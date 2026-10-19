@@ -7,7 +7,8 @@ Re-checks the somatic candidates of a multi-sample VCF in the BAM files of the s
     python SMuRF.py -i <input.vcf.gz> -b <sample.bam> [-b ...] -n <control sample> -t <threads> -c <config.ini>
 
 Outputs (in the working directory): <input>.SMuRF.vcf (all records, with filters), <input>.SMuRF.filtered.vcf (PASS
-records), <input>.SMuRF.vafplot.pdf and SMuRF_config.ini (the settings used).
+records), <input>.SMuRF.vafplot.pdf and SMuRF_config.ini (the settings used); with --split_samples also
+<input>_<sample>.SMuRF.filtered.vcf per non-control sample.
 
 v4.0.0: VCF handling with pysam (PyVCF 0.6.8 is unmaintained and does not install on current Python). The filter
 logic is the same as v3.0.3 (tests/test_equivalence.py); known v3 issues are kept on purpose and marked "v3:" -
@@ -108,6 +109,9 @@ def parse_args(argv=None):
     parser.add_argument('-t', '--threads', type=int, help='Number of threads', default=8, required=False)
     parser.add_argument('-c', '--config', default=os.path.dirname(os.path.abspath(__file__)) + "/config.ini", type=str,
                         help='Give the full path to your own ini file (default: %(default)s)')
+    parser.add_argument('-s', '--split_samples', action='store_true',
+                        help='Also write one VCF per (non-control) sample: <input>_<sample>.SMuRF.filtered.vcf with the '
+                             'PASS records in which the sample is clonal and passed QC')
     parser.add_argument('-v', '--version', action='version', version=__version__)
     args = parser.parse_args(argv)
     args.bam = [x for sub in args.bam for x in sub]           # flatten
@@ -671,6 +675,38 @@ def write_filtered(all_vcf, vcf_name):
                     out.write(record)
 
 
+def write_sample_vcfs(filtered_vcf, vcf_name, samples):
+    """
+    Per-sample VCFs (replaces scripts/split_in_single_sample_vcfs.sh): a record goes to a sample's file if the
+    sample is in both CLONAL_SAMPLE_NAMES and PASS_QC_SAMPLE_NAMES - exact names (the script's regex also matched a
+    name inside a longer name ending in it, e.g. Cell1 in PTA_Cell1).
+    """
+    outs = {}
+    with open(filtered_vcf) as fh:
+        meta = []
+        for line in fh:
+            if line.startswith('##'):
+                meta.append(line)
+                continue
+            cols = line.rstrip('\n').split('\t')
+            if line.startswith('#CHROM'):
+                index = {name: i for i, name in enumerate(cols) if i >= 9}
+                for sample in samples:
+                    out = open('{}_{}.SMuRF.filtered.vcf'.format(vcf_name, sample), 'w')
+                    out.writelines(meta)
+                    out.write('\t'.join(cols[:9] + [sample]) + '\n')
+                    outs[sample] = out
+                continue
+            info = dict(item.partition('=')[::2] for item in cols[7].split(';'))
+            clonal = set(info.get('CLONAL_SAMPLE_NAMES', '').split(','))
+            passed = set(info.get('PASS_QC_SAMPLE_NAMES', '').split(','))
+            for sample in samples:
+                if sample in clonal and sample in passed:
+                    outs[sample].write('\t'.join(cols[:9] + [cols[index[sample]]]) + '\n')
+    for out in outs.values():
+        out.close()
+
+
 def main(argv=None):
     args = parse_args(argv)
     cfg = read_config(args.config)
@@ -699,6 +735,10 @@ def main(argv=None):
     create_vaf_plot(vaf_dict, s, vcf_name)
     all_vcf = merge_tmp_vcfs([name for name, _ in contigs], vcf_name)
     write_filtered(all_vcf, vcf_name)
+    if args.split_samples:
+        with pysam.VariantFile(all_vcf) as vcf:
+            samples = [name for name in vcf.header.samples if name not in args.normal]
+        write_sample_vcfs(vcf_name + '.SMuRF.filtered.vcf', vcf_name, samples)
     shutil.rmtree(TMP_DIR)
 
 

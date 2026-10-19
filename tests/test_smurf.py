@@ -5,6 +5,7 @@ SMuRF tests on synthetic data (tests/make_test_data.py). Run from the repository
 - test_worker_error_stops_run: a failing worker stops SMuRF with an error (v3 could hang).
 - test_bam_order_*: OverlappingIndelInControl from the control BAM(s) only, independent of the BAM order (S3).
 - test_indel_switch: indel = False filters indels (S4).
+- test_split_samples: per-sample VCFs with exact name matching (S2).
 - test_config_environment: environment variables differing only in case do not crash SMuRF, and the environment is
   not copied into SMuRF_config.ini.
 """
@@ -124,3 +125,24 @@ def test_indel_switch(data, tmp_path):
         else:
             assert got[pos] == filt, pos
     assert any(got[p] == {"Indel"} for p in indels)
+
+
+def test_split_samples(data, tmp_path):
+    result = run_smurf(data, tmp_path, extra_args=["--split_samples"])
+    assert result.returncode == 0, result.stderr
+    _, _, records = vcfcompare.read_vcf(str(tmp_path / "test.SMuRF.filtered.vcf"))
+    assert not (tmp_path / "test_NORMAL.SMuRF.filtered.vcf").exists()
+    for cell in make_test_data.CELLS:
+        path = tmp_path / "test_{}.SMuRF.filtered.vcf".format(cell)
+        _, samples, cell_records = vcfcompare.read_vcf(str(path))
+        assert samples == [cell]
+        want = [r["site"] for r in records
+                if cell in r["INFO"].get("CLONAL_SAMPLE_NAMES", ()) and cell in r["INFO"].get("PASS_QC_SAMPLE_NAMES", ())]
+        assert [r["site"] for r in cell_records] == want, cell
+        assert want, cell
+        for r in cell_records:
+            full = next(x for x in records if x["site"] == r["site"])
+            assert r["FORMAT"][cell] == full["FORMAT"][cell]
+    # 1:1500 is clonal in Cell1 but Cell1 failed QC there (BAM coverage 4): not in Cell1's file
+    _, _, cell1 = vcfcompare.read_vcf(str(tmp_path / "test_Cell1.SMuRF.filtered.vcf"))
+    assert ("1", 1500) not in {r["site"][:2] for r in cell1}
