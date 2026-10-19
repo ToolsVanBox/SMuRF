@@ -4,6 +4,7 @@ SMuRF tests on synthetic data (tests/make_test_data.py). Run from the repository
 - test_equivalence: output equals the v3.0.3 output (tests/expected/, made with tests/run_legacy.py), at 1 and 3 threads.
 - test_worker_error_stops_run: a failing worker stops SMuRF with an error (v3 could hang).
 - test_bam_order_*: OverlappingIndelInControl from the control BAM(s) only, independent of the BAM order (S3).
+- test_indel_switch: indel = False filters indels (S4).
 - test_config_environment: environment variables differing only in case do not crash SMuRF, and the environment is
   not copied into SMuRF_config.ini.
 """
@@ -105,3 +106,21 @@ def test_bam_order_overlapping_indel_in_control(data, tmp_path, order):
     filters = filters_by_pos(tmp_path / "fixes.SMuRF.vcf")
     assert filters[("2", 1100)] == {"PASS"}                       # other indel only in a cell (v3: flagged if last BAM)
     assert filters[("2", 1300)] == {"OverlappingIndelInControl"}  # other indel in the control
+
+
+def test_indel_switch(data, tmp_path):
+    config = tmp_path / "config_no_indels.ini"
+    config.write_text((data / "config.ini").read_text().replace("indel = True", "indel = False"))
+    result = run_smurf(data, tmp_path, config=config)
+    assert result.returncode == 0, result.stderr
+    expected = filters_by_pos(os.path.join(HERE, "expected", "test.SMuRF.vcf"))
+    got = filters_by_pos(tmp_path / "test.SMuRF.vcf")
+    _, _, records = vcfcompare.read_vcf(str(tmp_path / "test.SMuRF.vcf"))
+    indels = {r["site"][:2] for r in records if len(r["site"][2]) > 1 or len(r["site"][3].split(",")[0]) > 1}
+    for pos, filt in expected.items():
+        earlier = filt & {"KnownVariant", "NoMQtag", "BadQual", "MultiAllelic", "BadMQ", "BlackList", "LowQual"}
+        if pos in indels and not earlier:
+            assert got[pos] == {"Indel"}, pos          # v3: never, the switch was read as a non-empty string
+        else:
+            assert got[pos] == filt, pos
+    assert any(got[p] == {"Indel"} for p in indels)

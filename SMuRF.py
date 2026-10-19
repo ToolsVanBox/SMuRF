@@ -227,6 +227,14 @@ def create_blacklist(blacklist_setting):
     return dict(blacklist)
 
 
+def as_bool(value):
+    """ini boolean (True/False, yes/no, on/off, 1/0); an invalid value stops SMuRF."""
+    states = configparser.ConfigParser.BOOLEAN_STATES
+    if str(value).strip().lower() not in states:
+        sys.exit("Not a boolean in the config: {!r}".format(value))
+    return states[str(value).strip().lower()]
+
+
 def normalise_chrom(chrom):
     return re.sub("chr|chrom", "", chrom.lower())
 
@@ -302,7 +310,7 @@ def site_filters(record, header, s, blacklist):
         filters.append('BadMQ')
     elif chrom in blacklist and record.pos in blacklist[chrom]:
         filters.append("BlackList")
-    elif is_indel and not s['indel']:                     # v3: the string 'False' is true, so never filtered
+    elif is_indel and not as_bool(s['indel']):            # v3 tested the string: 'False' is true, never filtered
         filters.append("Indel")
     return filters
 
