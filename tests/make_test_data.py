@@ -243,6 +243,7 @@ know_variant_flag_values = 0.1 0.1 0.1
 
 
 def main(out_dir):
+    out_dir = os.path.abspath(out_dir)          # config.ini holds the blacklist path: valid from any working dir
     os.makedirs(out_dir, exist_ok=True)
     rng = random.Random(SEED)
     ref = make_reference(rng)
