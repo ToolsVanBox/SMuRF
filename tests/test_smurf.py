@@ -3,6 +3,7 @@ SMuRF tests on synthetic data (tests/make_test_data.py). Run from the repository
 
 - test_equivalence: output equals the v3.0.3 output (tests/expected/, made with tests/run_legacy.py), at 1 and 3 threads.
 - test_worker_error_stops_run: a failing worker stops SMuRF with an error (v3 could hang).
+- test_bam_order_*: OverlappingIndelInControl from the control BAM(s) only, independent of the BAM order (S3).
 - test_config_environment: environment variables differing only in case do not crash SMuRF, and the environment is
   not copied into SMuRF_config.ini.
 """
@@ -31,14 +32,22 @@ def data(tmp_path_factory):
     return d
 
 
-def run_smurf(data, workdir, threads=2, bams=None, env_extra=None, timeout=300):
+def run_smurf(data, workdir, threads=2, bams=None, env_extra=None, timeout=300, vcf="test.vcf.gz", config=None,
+              extra_args=()):
     env = dict(os.environ, MPLCONFIGDIR=str(workdir / "mpl"))
     env.update(env_extra or {})
-    cmd = [sys.executable, os.path.join(REPO, "SMuRF.py"), "-i", str(data / "test.vcf.gz")]
+    cmd = [sys.executable, os.path.join(REPO, "SMuRF.py"), "-i", str(data / vcf)]
     for bam in (bams or [str(data / b) for b in SAMPLE_BAMS]):
         cmd += ["-b", bam]
-    cmd += ["-n", make_test_data.NORMAL, "-t", str(threads), "-c", str(data / "config.ini")]
+    cmd += ["-n", make_test_data.NORMAL, "-t", str(threads), "-c", str(config or data / "config.ini")]
+    cmd += list(extra_args)
     return subprocess.run(cmd, cwd=workdir, env=env, capture_output=True, text=True, timeout=timeout)
+
+
+def filters_by_pos(path):
+    """{(contig, pos): set of FILTER values}"""
+    _, _, records = vcfcompare.read_vcf(str(path))
+    return {r["site"][:2]: set(r["FILTER"]) for r in records}
 
 
 @pytest.mark.parametrize("threads", [1, 3])
@@ -72,3 +81,27 @@ def test_config_environment(data, tmp_path):
     written = (tmp_path / "SMuRF_config.ini").read_text()
     assert "do-not-copy" not in written
     assert "[SMuRF]" in written and "clonal_threshold = 0.15" in written
+
+
+def test_bam_order_does_not_change_output(data, tmp_path):
+    # v3: with the normal BAM not given last, 1:1800 lost OverlappingIndelInControl and name lists changed order
+    bams = [str(data / b) for b in reversed(SAMPLE_BAMS)]
+    result = run_smurf(data, tmp_path, bams=bams)
+    assert result.returncode == 0, result.stderr
+    for name in ("test.SMuRF.vcf", "test.SMuRF.filtered.vcf"):
+        diffs = vcfcompare.compare(os.path.join(HERE, "expected", name), str(tmp_path / name))
+        assert not diffs, "\n".join([name] + diffs)
+
+
+@pytest.mark.parametrize("order", ["normal_last", "normal_first", "cell2_last"])
+def test_bam_order_overlapping_indel_in_control(data, tmp_path, order):
+    bams = [str(data / b) for b in SAMPLE_BAMS]
+    if order == "normal_first":
+        bams = bams[-1:] + bams[:-1]
+    elif order == "cell2_last":
+        bams = [b for b in bams if not b.endswith("Cell2.bam")] + [str(data / "Cell2.bam")]
+    result = run_smurf(data, tmp_path, bams=bams, vcf="fixes.vcf.gz")
+    assert result.returncode == 0, result.stderr
+    filters = filters_by_pos(tmp_path / "fixes.SMuRF.vcf")
+    assert filters[("2", 1100)] == {"PASS"}                       # other indel only in a cell (v3: flagged if last BAM)
+    assert filters[("2", 1300)] == {"OverlappingIndelInControl"}  # other indel in the control

@@ -448,46 +448,53 @@ def count_reads(bam, record, s):
 
 
 def calculate_vaf(record, filters, s, normals, bams):
-    """BAM-based VAF per sample (v3 calculate_vaf). bams: list of (AlignmentFile, sample name) in -b order."""
+    """
+    BAM-based VAF per sample (v3 calculate_vaf). bams: list of (AlignmentFile, read-group sample name).
+    Results are applied in VCF column order, so the output does not depend on the order of the BAMs.
+    """
     record_vaf = {}
     vaf_info = collections.defaultdict(lambda: collections.defaultdict(list))
     qc = collections.defaultdict(dict)
-    sample = "UNKNOWN"
     absent = float(s['absent_threshold'])
     clonal = float(s['clonal_threshold'])
-    dx = 0
 
-    for call in record.samples.values():
-        call['VAF'] = None
-        call['CAD'] = None
+    counts = {}
+    control_dx = 0
     for bam, sample_name in bams:
         dv, dr, dx = count_reads(bam, record, s)
-        if dv + dr == 0:
-            continue
-        vaf = float("{0:.2f}".format(dv / float(dv + dr)))
-        for name, call in record.samples.items():
-            sample = name not in normals
-            if name == sample_name:
-                if vaf > absent and name not in normals:
-                    record_vaf[name] = vaf
-                ft = get_ft(call)
-                if float(dv + dr) < int(s['coverage']):
-                    ft = 'LowCov'
-                    qc[sample][name] = 'LowCov'
-                else:
-                    qc[sample][name] = ft
-                call['VAF'] = vaf
-                call['CAD'] = (dr, dv)
-                call['FT'] = ft
-                if vaf <= absent:
-                    vaf_info[sample]['ABSENT'].append(name)
-                elif vaf < clonal:
-                    vaf_info[sample]['SUBCLONAL'].append(name)
-                else:
-                    vaf_info[sample]['CLONAL'].append(name)
+        if sample_name in normals:
+            control_dx += dx        # reads with another indel at the position, in the control BAM(s) only
+        if dv + dr > 0:
+            counts[sample_name] = (dv, dr)
 
-    # v3: `sample` is the control flag of the LAST VCF column and `dx` the count of the LAST BAM given
-    if not sample and dx > 0:
+    for name, call in record.samples.items():
+        call['VAF'] = None
+        call['CAD'] = None
+        if name not in counts:
+            continue
+        dv, dr = counts[name]
+        sample = name not in normals
+        vaf = float("{0:.2f}".format(dv / float(dv + dr)))
+        if vaf > absent and sample:
+            record_vaf[name] = vaf
+        ft = get_ft(call)
+        if float(dv + dr) < int(s['coverage']):
+            ft = 'LowCov'
+            qc[sample][name] = 'LowCov'
+        else:
+            qc[sample][name] = ft
+        call['VAF'] = vaf
+        call['CAD'] = (dr, dv)
+        call['FT'] = ft
+        if vaf <= absent:
+            vaf_info[sample]['ABSENT'].append(name)
+        elif vaf < clonal:
+            vaf_info[sample]['SUBCLONAL'].append(name)
+        else:
+            vaf_info[sample]['CLONAL'].append(name)
+
+    # v3 used the count of the LAST BAM given and only if the LAST VCF column was a control (S3)
+    if control_dx > 0:
         filters.append('OverlappingIndelInControl')
     if len(qc[False]) > 0 and list(qc[False].values()).count('PASS') == 0:
         filters.append('AllControlsFailedQC')

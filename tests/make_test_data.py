@@ -5,7 +5,8 @@ multi-sample VCF whose records are designed to hit every filter branch of SMuRF.
 
     python tests/make_test_data.py <out_dir>
 
-Writes <out_dir>/ref.fa(.fai), <sample>.bam(.bai), test.vcf.gz(.tbi), blacklist.bed and config.ini.
+Writes <out_dir>/ref.fa(.fai), <sample>.bam(.bai), test.vcf.gz(.tbi) (input of the v3 reference),
+fixes.vcf.gz(.tbi) (records for the tests of the v4 fixes), blacklist.bed and config.ini.
 Everything is deterministic (fixed random seed), so the same files are made on every machine.
 """
 import os
@@ -70,6 +71,13 @@ RECORDS = [
     rec("2", 500, Cell1=HET, NORMAL=("./.", None, None, (0, 0, 0))),             # normal no genotype
     rec("2", 700, kind="ins2", Cell1=HET, NORMAL=("0/0", 30, 60, (25, 0, 5))),   # insertion, other indel in normal
     rec("2", 900, Cell1=HET, Cell10=HET, Cell2=HET),                             # PASS in all cells
+]
+
+# Records for the tests of the v4 fixes, written to fixes.vcf.gz (test.vcf.gz stays the v3 reference input).
+# Their reads are in the same BAMs, far enough from the RECORDS positions not to overlap them.
+FIX_RECORDS = [
+    rec("2", 1100, kind="del1", Cell1=HET, Cell2=("0/0", 20, 40, (15, 0, 5))),   # other indel in a CELL only
+    rec("2", 1300, kind="ins2", Cell1=HET, NORMAL=("0/0", 30, 60, (25, 0, 5))),  # other indel in the control
 ]
 
 BLACKLIST = [("1", 700)]
@@ -160,7 +168,7 @@ def fmt(v):
     return "." if v is None else str(v)
 
 
-def write_vcf(out_dir, records, allele_list):
+def write_vcf(out_dir, records, allele_list, name="test"):
     lines = ["##fileformat=VCFv4.2",
              '##FILTER=<ID=PASS,Description="All filters passed">',
              '##FILTER=<ID=LowQual,Description="Low quality">']
@@ -190,7 +198,7 @@ def write_vcf(out_dir, records, allele_list):
             calls.append(":".join([gt, ad, fmt(sdp), fmt(gq)]))
         lines.append("\t".join([r["contig"], str(r["pos"]), r["id"], ref_allele, ",".join(alt_alleles),
                                 str(r["qual"]) + ".25", r["filter"], ";".join(info), "GT:AD:DP:GQ"] + calls))
-    plain = os.path.join(out_dir, "test.vcf")
+    plain = os.path.join(out_dir, name + ".vcf")
     with open(plain, "w") as fh:
         fh.write("\n".join(lines) + "\n")
     pysam.tabix_compress(plain, plain + ".gz", force=True)
@@ -243,12 +251,13 @@ def main(out_dir):
             fh.write(">{}\n{}\n".format(n, ref[n]))
     pysam.faidx(os.path.join(out_dir, "ref.fa"))
     allele_list, edits = [], []
-    for r in RECORDS:
+    for r in RECORDS + FIX_RECORDS:            # RECORDS first: their random draws do not change
         ref_allele, alt_alleles, alt_edit, other_edit = alleles(ref[r["contig"]], r, rng)
         allele_list.append((ref_allele, alt_alleles))
         edits.append((alt_edit, other_edit))
-    write_bams(out_dir, ref, RECORDS, edits)
-    write_vcf(out_dir, RECORDS, allele_list)
+    write_bams(out_dir, ref, RECORDS + FIX_RECORDS, edits)
+    write_vcf(out_dir, RECORDS, allele_list[:len(RECORDS)])
+    write_vcf(out_dir, FIX_RECORDS, allele_list[len(RECORDS):], name="fixes")
     write_blacklist_and_config(out_dir)
 
 
