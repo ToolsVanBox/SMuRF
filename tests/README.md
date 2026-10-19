@@ -18,6 +18,7 @@ python -m pytest tests
 
 ## The reference output (`tests/expected/`)
 
+Already in the repository - only needed again if the test data (`RECORDS` in `make_test_data.py`) changes.
 Made with the PyVCF version of SMuRF (master `6751ce4`, v3.0.3; same filter logic as the v3.0.2 code in the
 `smurf:3.0.5` image) on a current Python:
 
@@ -26,8 +27,9 @@ pip install pysam numpy scikit-learn matplotlib fissix
 python tests/make_test_data.py data/
 python tests/setup_legacy_pyvcf.py pyvcf068/          # PyVCF 0.6.8, converted with lib2to3 as its setup.py did
 git show 6751ce4:SMuRF.py > SMuRF_legacy.py
+PY=$(command -v python)                              # full path: env -i below clears PATH (conda, modules)
 mkdir run && cd run
-env -i PATH=/usr/bin:/bin:/usr/sbin PYTHONPATH=../pyvcf068 python ../tests/run_legacy.py ../SMuRF_legacy.py \
+env -i PATH=/usr/bin:/bin:/usr/sbin PYTHONPATH=../pyvcf068 "$PY" ../tests/run_legacy.py ../SMuRF_legacy.py \
     -i ../data/test.vcf.gz -b ../data/Cell1.bam -b ../data/Cell10.bam -b ../data/Cell2.bam -b ../data/NORMAL.bam \
     -n NORMAL -t 2 -c ../data/config.ini
 grep -v '^##SMuRFCmd' test.SMuRF.vcf > ../tests/expected/test.SMuRF.vcf
@@ -37,7 +39,7 @@ grep -v '^##SMuRFCmd' test.SMuRF.filtered.vcf > ../tests/expected/test.SMuRF.fil
 `run_legacy.py` only adds compatibility shims (listed in the file); none of them changes a filter decision.
 `env -i`: v3 copies every environment variable into its config parser and crashes on variables that differ only in case.
 
-## Check the reference against the production image (once, on the HPC)
+## Check the reference against the production image (once, on the HPC; run from the repository root)
 
 The v3.0.2 code in the production image, on the same synthetic data, must give the same records:
 
