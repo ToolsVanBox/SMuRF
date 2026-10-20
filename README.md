@@ -51,3 +51,20 @@ Convert your vcf file to requested character encoding
 ```
 > iconv -f iso-8859-1 -t utf8 [FILE] > [OUTPUT]
 ```
+
+## v4 (branch `pysam-port`)
+
+VCF handling with pysam (Python 3.13); the filter logic equals v3 (tests in `tests/`, see `tests/README.md`).
+New options, all optional - without them the output is the same as v3:
+
+| Where | Option | Effect |
+|---|---|---|
+| command line | `--blacklist <file[,file]>` | blacklist(s), `.bed` or `.vcf`; overrides `blacklist` in the ini |
+| command line | `-s / --split_samples` | also write `<input>_<sample>.SMuRF.filtered.vcf` per non-control sample (records where the sample is in CLONAL_SAMPLE_NAMES and PASS_QC_SAMPLE_NAMES, exact names) |
+| ini `[SMuRF]` | `qual_ref = 110` | site QUAL cutoff `qual_ref - 10 x log10(N samples)` instead of the fixed `qual` |
+| ini `[SMuRF]` | `min_alt_reads = 2` | a sample with fewer variant reads gets FT `LowAltReads` (not a carrier) |
+| ini `[SMuRF]` | `known_variant_info = GNOMAD_COMMON`, `known_variant_min = 1` | FILTER `KnownVariant` from a population-frequency INFO key |
+| ini `[SMuRF]` | `multiallelic_rescue = True` (`ma_min_alt_reads = 2`, `ma_max_other_reads = 0`) | allele-aware evaluation of split multi-allelic records (`bcftools norm -m -any --multi-overlaps . --old-rec-tag MA_ORIG`); rescued alleles get INFO `MA_RESCUED` |
+
+Also fixed: `indel = False` works; OverlappingIndelInControl uses the control BAM(s) in any order; a failing
+worker stops the run; `SMuRF_config.ini` no longer contains the environment.
