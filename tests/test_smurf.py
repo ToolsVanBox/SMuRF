@@ -8,6 +8,7 @@ SMuRF tests on synthetic data (tests/make_test_data.py). Run from the repository
 - test_split_samples: per-sample VCFs with exact name matching (S2).
 - test_qual_* / test_min_alt_reads: batch-size-adjusted site QUAL and minimum variant reads per carrier (S10).
 - test_blacklist_option: --blacklist overrides the config's blacklist (S1).
+- test_known_variant_*: KnownVariant from a population-frequency INFO key such as GNOMAD_COMMON (S7).
 - test_config_environment: environment variables differing only in case do not crash SMuRF, and the environment is
   not copied into SMuRF_config.ini.
 """
@@ -202,3 +203,20 @@ def test_blacklist_option(data, tmp_path):
     filters = filters_by_pos(tmp_path / "test.SMuRF.vcf")
     assert filters[("1", 900)] == {"BlackList"}      # was NoSampleEvidence
     assert filters[("1", 700)] == {"PASS"}           # was BlackList with the config's blacklist
+
+
+def test_known_variant_default_off(data, tmp_path):
+    result = run_smurf(data, tmp_path, vcf="fixes.vcf.gz")
+    assert result.returncode == 0, result.stderr
+    filters = filters_by_pos(tmp_path / "fixes.SMuRF.vcf")
+    assert filters[("2", 1200)] == {"PASS"} and filters[("1", 2700)] == {"PASS"}
+
+
+def test_known_variant_gnomad_common(data, tmp_path):
+    config = config_with(data, tmp_path, "known_variant_info = GNOMAD_COMMON\nknown_variant_min = 1\n")
+    result = run_smurf(data, tmp_path, vcf="fixes.vcf.gz", config=config)
+    assert result.returncode == 0, result.stderr
+    filters = filters_by_pos(tmp_path / "fixes.SMuRF.vcf")
+    assert filters[("2", 1200)] == {"KnownVariant"}  # GNOMAD_COMMON=1
+    assert filters[("1", 2700)] == {"PASS"}          # GNOMAD_COMMON=0
+    assert filters[("2", 1450)] == {"PASS"}          # no GNOMAD_COMMON

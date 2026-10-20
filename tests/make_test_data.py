@@ -81,7 +81,10 @@ FIX_RECORDS = [
     rec("1", 2800, Cell1=("0/1", 20, 99, (4, 1, 0))),                            # clonal (VAF 0.2) with 1 ALT read
     rec("1", 2900, qual=101, Cell1=HET),           # QUAL 101.25: >= 100, < 110 - 10 x log10(4) = 103.98
     rec("2", 1450, qual=105, Cell1=HET),           # QUAL 105.25: passes both
+    rec("2", 1200, Cell1=HET, extra_info=["GNOMAD_COMMON=1"]),                   # common population allele
+    rec("1", 2700, Cell1=HET, extra_info=["GNOMAD_COMMON=0"]),                   # 0 = another allele is common
 ]
+FIX_HEADER = ['##INFO=<ID=GNOMAD_COMMON,Number=A,Type=Integer,Description="1 = allele in the gnomAD common resource">']
 
 BLACKLIST = [("1", 700)]
 
@@ -171,7 +174,7 @@ def fmt(v):
     return "." if v is None else str(v)
 
 
-def write_vcf(out_dir, records, allele_list, name="test"):
+def write_vcf(out_dir, records, allele_list, name="test", extra_header=()):
     lines = ["##fileformat=VCFv4.2",
              '##FILTER=<ID=PASS,Description="All filters passed">',
              '##FILTER=<ID=LowQual,Description="Low quality">']
@@ -180,6 +183,7 @@ def write_vcf(out_dir, records, allele_list, name="test"):
     lines += ['##INFO=<ID=DP,Number=1,Type=Integer,Description="Depth">',
               '##INFO=<ID=MQ,Number=1,Type=Float,Description="RMS mapping quality">',
               '##INFO=<ID=dbNSFP_clinvar_clnsig,Number=1,Type=Integer,Description="Wrongly typed field">',
+              ] + list(extra_header) + [
               '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">',
               '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Allelic depths">',
               '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">',
@@ -263,7 +267,7 @@ def main(out_dir):
         edits.append((alt_edit, other_edit))
     write_bams(out_dir, ref, RECORDS + FIX_RECORDS, edits)
     write_vcf(out_dir, RECORDS, allele_list[:len(RECORDS)])
-    write_vcf(out_dir, FIX_RECORDS, allele_list[len(RECORDS):], name="fixes")
+    write_vcf(out_dir, FIX_RECORDS, allele_list[len(RECORDS):], name="fixes", extra_header=FIX_HEADER)
     write_blacklist_and_config(out_dir)
 
 

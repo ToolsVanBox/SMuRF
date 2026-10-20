@@ -74,7 +74,7 @@ NEW_INFOS = [
 def new_filters(cfg):
     s = cfg['SMuRF']
     return [
-        ('KnownVariant', 'Variant has already an ID, excluding COSMIC_IDs'),
+        ('KnownVariant', 'Known population variant (' + s['known_variant_desc'] + ')'),
         ('BadMQ', 'Variant with MQ <' + str(s['mq'])),
         ('BadQual', 'Variant with a QUAL <' + str(s['qual_min'])),
         ('MultiAllelic', 'Variant has multiple alternative alleles'),
@@ -170,6 +170,10 @@ def config_values(cfg, n_samples):
     else:
         s['qual_min'] = float(s['qual'])
     s['min_alt_reads'] = int(s.get('min_alt_reads', '0') or 0)
+    if s.get('known_variant_info', '').strip():
+        s['known_variant_desc'] = 'INFO/{} >= {}'.format(s['known_variant_info'].strip(), s.get('known_variant_min', '1'))
+    else:
+        s['known_variant_desc'] = 'variant has already an ID, excluding COSMIC_IDs'
     return s
 
 
@@ -316,6 +320,13 @@ def site_filters(record, header, s, blacklist):
             if flag_ids[i] in record.info and first_value(record.info[flag_ids[i]]) > float(flag_values[i]):
                 known = True
                 break
+    # S7: population-frequency marker in INFO, e.g. GNOMAD_COMMON (Number=A, 1 = common allele) from ASAP's
+    # gnomAD module; the value for the first ALT (multi-allelic records are filtered below)
+    key = s.get('known_variant_info', '').strip()
+    if key and key in record.info:
+        value = first_value(record.info[key])
+        if value is not None and float(value) >= float(s.get('known_variant_min', '1')):
+            known = True
     is_indel = len(record.alts[0]) > 1 or len(record.ref) > 1
     if known:
         filters.append("KnownVariant")
@@ -745,7 +756,7 @@ def main(argv=None):
         contigs = [(name, contig.length or 0) for name, contig in vcf.header.contigs.items()]
     by_size = [name for name, _ in sorted(contigs, key=lambda c: c[1], reverse=True)]
 
-    cfg_filters = {'SMuRF': {k: s[k] for k in ('mq', 'qual_min', 'coverage', 'min_alt_reads')}}
+    cfg_filters = {'SMuRF': {k: s[k] for k in ('mq', 'qual_min', 'coverage', 'min_alt_reads', 'known_variant_desc')}}
     tasks = [(contig, vcf_path, s, cfg_filters, cmdline, args.normal, bam_list, blacklist) for contig in by_size]
     vaf_dict = collections.defaultdict(list)
     # A failing worker raises here and stops the run (v3 could hang or silently miss a contig)
