@@ -84,7 +84,54 @@ FIX_RECORDS = [
     rec("2", 1200, Cell1=HET, extra_info=["GNOMAD_COMMON=1"]),                   # common population allele
     rec("1", 2700, Cell1=HET, extra_info=["GNOMAD_COMMON=0"]),                   # 0 = another allele is common
 ]
-FIX_HEADER = ['##INFO=<ID=GNOMAD_COMMON,Number=A,Type=Integer,Description="1 = allele in the gnomAD common resource">']
+FIX_HEADER = ['##INFO=<ID=GNOMAD_COMMON,Number=A,Type=Integer,Description="1 = allele in the gnomAD common resource">',
+              '##INFO=<ID=MA_ORIG,Number=1,Type=String,Description="Original record (bcftools norm --old-rec-tag)">',
+              '##FORMAT=<ID=PL,Number=G,Type=Integer,Description="Phred-scaled genotype likelihoods">']
+
+# Multi-allelic sites (S9) as PTATO gives them to SMuRF: split with `bcftools norm -m -any --multi-overlaps .
+# --old-rec-tag MA_ORIG` - one line per ALT allele, other alleles' genotypes missing ('0/.'), PL subset to the
+# allele, GQ inherited from the original record. `reads` per sample: (REF, allele 1, allele 2) in the BAMs.
+# lines: (allele index, {sample: (GT, DP, GQ, PL)}); samples not given: hom-ref.
+MA_SITES = [
+    # class B (main target): Cell1 carries allele 1; 1 read of allele 2 in Cell10 (noise). Inherited GQ 30 < 99,
+    # the allele's own PL gives 99.
+    dict(rec=rec("3", 100, kind="multi", Cell1=("", 0, 0, (10, 10, 0)), Cell10=("", 0, 0, (19, 0, 1))),
+         lines=[(1, {"Cell1": ("0/1", 20, 30, "300,0,300"), "Cell10": ("0/.", 20, 20, ".")}),
+                (2, {"Cell1": ("0/.", 20, 30, "."), "Cell10": ("0/1", 20, 20, "20,0,300")})]),
+    # class D: germline het allele 1 in the normal, a new allele 2 in Cell1 (never rescued)
+    dict(rec=rec("3", 200, kind="multi", NORMAL=("", 0, 0, (15, 15, 0)), Cell1=("", 0, 0, (0, 10, 10))),
+         lines=[(1, {"NORMAL": ("0/1", 30, 99, "300,0,300"), "Cell1": ("1/.", 20, 50, ".")}),
+                (2, {"NORMAL": ("0/.", 30, 99, "."), "Cell1": ("./1", 20, 50, ".")})]),
+    # class C: SNV in Cell1 + spanning deletion (*) in Cell2
+    dict(rec=rec("3", 300, kind="multi", Cell1=("", 0, 0, (10, 10, 0))), star=True,
+         lines=[(1, {"Cell1": ("0/1", 20, 30, "300,0,300"), "Cell2": ("0/.", 20, 40, ".")}),
+                (2, {"Cell1": ("0/.", 20, 30, "."), "Cell2": ("0/1", 20, 40, "40,0,400")})]),
+    # carrier with reads of the other allele as well (4 of 20)
+    dict(rec=rec("3", 400, kind="multi", Cell1=("", 0, 0, (8, 8, 4)), Cell10=("", 0, 0, (19, 0, 1))),
+         lines=[(1, {"Cell1": ("0/1", 20, 99, "300,0,300"), "Cell10": ("0/.", 20, 20, ".")}),
+                (2, {"Cell1": ("0/.", 20, 99, "."), "Cell10": ("0/1", 20, 20, "20,0,300")})]),
+]
+
+
+def ma_lines(site, ref_allele, alts):
+    """(contig, pos, VCF line) per allele of a split multi-allelic site."""
+    r = site["rec"]
+    allele = {1: alts[0], 2: "*" if site.get("star") else alts[1]}
+    orig = "{}|{}|{}|{},{}".format(r["contig"], r["pos"], ref_allele, allele[1], allele[2])
+    out = []
+    for idx, given in site["lines"]:
+        calls, dp = [], 0
+        for s in SAMPLES:
+            default = ("0/0", 30, 60, "0,90,900") if s == NORMAL else ("0/0", 20, 40, "0,60,600")
+            gt, sdp, gq, pl = given.get(s, default)
+            reads = r["gts"][s][3]
+            dp += sdp
+            calls.append(":".join([gt, "{},{}".format(reads[0], reads[idx] if allele[idx] != "*" else 0),
+                                   str(sdp), str(gq), pl]))
+        info = "DP={};MQ=60.00;MA_ORIG={}|{}".format(dp, orig, idx)
+        out.append((r["contig"], r["pos"], "\t".join([r["contig"], str(r["pos"]), ".", ref_allele, allele[idx],
+                                                     "500.25", "PASS", info, "GT:AD:DP:GQ:PL"] + calls)))
+    return out
 
 BLACKLIST = [("1", 700)]
 
@@ -174,7 +221,7 @@ def fmt(v):
     return "." if v is None else str(v)
 
 
-def write_vcf(out_dir, records, allele_list, name="test", extra_header=()):
+def write_vcf(out_dir, records, allele_list, name="test", extra_header=(), extra_rows=()):
     lines = ["##fileformat=VCFv4.2",
              '##FILTER=<ID=PASS,Description="All filters passed">',
              '##FILTER=<ID=LowQual,Description="Low quality">']
@@ -190,8 +237,8 @@ def write_vcf(out_dir, records, allele_list, name="test", extra_header=()):
               '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Genotype quality">',
               "\t".join(["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT"] + SAMPLES)]
     order = {n: i for i, (n, _) in enumerate(CONTIGS)}
-    rows = sorted(zip(records, allele_list), key=lambda x: (order[x[0]["contig"]], x[0]["pos"]))   # tabix needs order
-    for r, (ref_allele, alt_alleles) in rows:
+    body = []
+    for r, (ref_allele, alt_alleles) in zip(records, allele_list):
         dp = sum((g[1] or 0) for g in r["gts"].values())
         info = ["DP={}".format(dp)]
         if r["mq"] is not None:
@@ -205,8 +252,11 @@ def write_vcf(out_dir, records, allele_list, name="test", extra_header=()):
             else:
                 ad = ",".join(str(x) for x in ([reads[0], reads[1]] + ([reads[2]] if len(alt_alleles) > 1 else [])))
             calls.append(":".join([gt, ad, fmt(sdp), fmt(gq)]))
-        lines.append("\t".join([r["contig"], str(r["pos"]), r["id"], ref_allele, ",".join(alt_alleles),
-                                str(r["qual"]) + ".25", r["filter"], ";".join(info), "GT:AD:DP:GQ"] + calls))
+        body.append((r["contig"], r["pos"], "\t".join([r["contig"], str(r["pos"]), r["id"], ref_allele,
+                                                      ",".join(alt_alleles), str(r["qual"]) + ".25", r["filter"],
+                                                      ";".join(info), "GT:AD:DP:GQ"] + calls)))
+    body += list(extra_rows)
+    lines += [row for _, _, row in sorted(body, key=lambda x: (order[x[0]], x[1]))]   # stable: tabix needs order
     plain = os.path.join(out_dir, name + ".vcf")
     with open(plain, "w") as fh:
         fh.write("\n".join(lines) + "\n")
@@ -261,13 +311,18 @@ def main(out_dir):
             fh.write(">{}\n{}\n".format(n, ref[n]))
     pysam.faidx(os.path.join(out_dir, "ref.fa"))
     allele_list, edits = [], []
-    for r in RECORDS + FIX_RECORDS:            # RECORDS first: their random draws do not change
+    ma_records = [site["rec"] for site in MA_SITES]
+    for r in RECORDS + FIX_RECORDS + ma_records:   # RECORDS first: their random draws do not change
         ref_allele, alt_alleles, alt_edit, other_edit = alleles(ref[r["contig"]], r, rng)
         allele_list.append((ref_allele, alt_alleles))
         edits.append((alt_edit, other_edit))
-    write_bams(out_dir, ref, RECORDS + FIX_RECORDS, edits)
+    write_bams(out_dir, ref, RECORDS + FIX_RECORDS + ma_records, edits)
+    n_fix = len(RECORDS) + len(FIX_RECORDS)
+    ma_rows = [row for site, (ref_allele, alts) in zip(MA_SITES, allele_list[n_fix:])
+               for row in ma_lines(site, ref_allele, alts)]
     write_vcf(out_dir, RECORDS, allele_list[:len(RECORDS)])
-    write_vcf(out_dir, FIX_RECORDS, allele_list[len(RECORDS):], name="fixes", extra_header=FIX_HEADER)
+    write_vcf(out_dir, FIX_RECORDS, allele_list[len(RECORDS):n_fix], name="fixes", extra_header=FIX_HEADER,
+              extra_rows=ma_rows)
     write_blacklist_and_config(out_dir)
 
 

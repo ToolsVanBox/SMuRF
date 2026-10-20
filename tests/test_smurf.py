@@ -9,6 +9,7 @@ SMuRF tests on synthetic data (tests/make_test_data.py). Run from the repository
 - test_qual_* / test_min_alt_reads: batch-size-adjusted site QUAL and minimum variant reads per carrier (S10).
 - test_blacklist_option: --blacklist overrides the config's blacklist (S1).
 - test_known_variant_*: KnownVariant from a population-frequency INFO key such as GNOMAD_COMMON (S7).
+- test_multiallelic_*: split multi-allelic records, rescue rule R1 (S9).
 - test_config_environment: environment variables differing only in case do not crash SMuRF, and the environment is
   not copied into SMuRF_config.ini.
 """
@@ -220,3 +221,53 @@ def test_known_variant_gnomad_common(data, tmp_path):
     assert filters[("2", 1200)] == {"KnownVariant"}  # GNOMAD_COMMON=1
     assert filters[("1", 2700)] == {"PASS"}          # GNOMAD_COMMON=0
     assert filters[("2", 1450)] == {"PASS"}          # no GNOMAD_COMMON
+
+
+def records_by_allele(path):
+    """{(contig, pos, alt): record}"""
+    _, _, records = vcfcompare.read_vcf(str(path))
+    return {(r["site"][0], r["site"][1], r["site"][3]): r for r in records}
+
+
+def ma_records(path):
+    return {k: v for k, v in records_by_allele(path).items() if k[0] == "3"}
+
+
+def test_multiallelic_default_not_rescued(data, tmp_path):
+    result = run_smurf(data, tmp_path, vcf="fixes.vcf.gz")
+    assert result.returncode == 0, result.stderr
+    recs = ma_records(tmp_path / "fixes.SMuRF.vcf")
+    assert len(recs) == 8
+    assert all(r["FILTER"] == {"MultiAllelic"} for r in recs.values())    # as v3 for an unsplit record
+
+
+def test_multiallelic_rescue(data, tmp_path):
+    config = config_with(data, tmp_path, "multiallelic_rescue = True\n")
+    result = run_smurf(data, tmp_path, vcf="fixes.vcf.gz", config=config, extra_args=["--split_samples"])
+    assert result.returncode == 0, result.stderr
+    by_pos = {}
+    for (c, pos, alt), r in ma_records(tmp_path / "fixes.SMuRF.vcf").items():
+        by_pos.setdefault(pos, []).append((alt, r))
+    first = {pos: rs[0][1] for pos, rs in by_pos.items()}        # allele 1 (lines are in allele order)
+    second = {pos: rs[1][1] for pos, rs in by_pos.items()}
+    # class B: allele 1 rescued (GQ from its own PL, 99, not the inherited 30); allele 2 = 1 read of noise
+    assert first[100]["FILTER"] == {"PASS"} and first[100]["INFO"]["MA_RESCUED"] is True
+    assert "Cell1" in first[100]["INFO"]["PASS_QC_SAMPLE_NAMES"]
+    assert second[100]["FILTER"] == {"NoClonalSample"} and "MA_RESCUED" not in second[100]["INFO"]
+    # class D: germline het in the normal; the new allele is removed because the normal carries another allele
+    assert first[200]["FILTER"] == {"ControlEvidence"}
+    assert second[200]["FILTER"] == {"AllControlsFailedQC"}
+    # class C: SNV rescued, the spanning-deletion allele filtered
+    assert first[300]["FILTER"] == {"PASS"} and first[300]["INFO"]["MA_RESCUED"] is True
+    assert second[300]["FILTER"] == {"SpanningDeletion"}
+    # carrier with 4 reads of the other allele: not a carrier, so not rescued; allele-aware VAF 8/20
+    assert first[400]["FILTER"] == {"MultiAllelic"}
+    assert first[400]["FORMAT"]["Cell1"]["FT"] == ("OtherAllele",)
+    assert first[400]["FORMAT"]["Cell1"]["VAF"] == (0.4,)
+    assert second[400]["FILTER"] == {"MultiAllelic"}
+    # the unsplit multi-allelic record of test.vcf stays MultiAllelic with rescue on
+    result = run_smurf(data, tmp_path, config=config)
+    assert filters_by_pos(tmp_path / "test.SMuRF.vcf")[("1", 600)] == {"MultiAllelic"}
+    # rescued alleles reach the per-sample VCF of their carrier
+    _, _, cell1 = vcfcompare.read_vcf(str(tmp_path / "fixes_Cell1.SMuRF.filtered.vcf"))
+    assert {("3", 100), ("3", 300)} <= {r["site"][:2] for r in cell1}

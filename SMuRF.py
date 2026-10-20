@@ -96,8 +96,13 @@ def new_filters(cfg):
         ('isRef', 'Genotype is a reference (i.e. reference 0/0)'),
         ('isVariant', 'Genotype is a variant (i.e. not reference 0/0)'),
         ('LowGQ', 'Variant has a low genome quality for this sample/control'),
-    ] + ([('LowAltReads', 'Sample has fewer than ' + str(s['min_alt_reads']) + ' reads with the variant (sample only)')]
-         if s['min_alt_reads'] > 0 else [])
+    ] + ([('LowAltReads', 'Sample has fewer than ' + str(s['min_alt_reads']) + ' reads with the variant (sample only)'
+             + ('; split multi-allelic records: ' + str(max(s['min_alt_reads'], s['ma_min_alt_reads']))
+                if s['ma_rescue'] else ''))]
+         if s['min_alt_reads'] > 0 or s['ma_rescue'] else []) + (
+        [('SpanningDeletion', 'Split multi-allelic record of a spanning deletion allele (*)'),
+         ('OtherAllele', 'Split multi-allelic record: sample has more than ' + str(s['ma_max_other_reads']) +
+          ' reads with another allele (sample only)')] if s['ma_rescue'] else [])
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -170,6 +175,9 @@ def config_values(cfg, n_samples):
     else:
         s['qual_min'] = float(s['qual'])
     s['min_alt_reads'] = int(s.get('min_alt_reads', '0') or 0)
+    s['ma_rescue'] = as_bool(s.get('multiallelic_rescue', 'False'))
+    s['ma_min_alt_reads'] = int(s.get('ma_min_alt_reads', '2') or 0)
+    s['ma_max_other_reads'] = int(s.get('ma_max_other_reads', '0') or 0)
     if s.get('known_variant_info', '').strip():
         s['known_variant_desc'] = 'INFO/{} >= {}'.format(s['known_variant_info'].strip(), s.get('known_variant_min', '1'))
     else:
@@ -229,6 +237,9 @@ def add_header_lines(header, cfg, cmdline):
     for key, number, typ, desc in NEW_INFOS:
         if key not in header.info:
             header.info.add(key, number, typ, desc)
+    if cfg['SMuRF']['ma_rescue'] and 'MA_RESCUED' not in header.info:
+        header.info.add('MA_RESCUED', 0, 'Flag', 'Allele of a split multi-allelic record that passed the per-allele '
+                        'evidence rules (rule R1)')
 
 
 def create_blacklist(blacklist_setting):
@@ -300,6 +311,29 @@ def check_vep_csq(header, f_ids, f_values, record):
     return False
 
 
+def is_split_multiallelic(record):
+    """
+    One allele of a multi-allelic record split by `bcftools norm -m -any --old-rec-tag MA_ORIG`: MA_ORIG holds the
+    original record (CHROM|POS|REF|ALT[|allele]) and its ALT has more than one allele.
+    """
+    if 'MA_ORIG' not in record.info:
+        return False
+    value = record.info['MA_ORIG']
+    if isinstance(value, (tuple, list)):      # pysam splits the value at the commas of the original ALT list
+        value = ','.join(str(v) for v in value)
+    parts = str(value).split('|')
+    return len(parts) > 3 and ',' in parts[3]
+
+
+def gq_from_pl(call):
+    """GQ from the (split) record's own PL: second-lowest minus lowest, capped at 99 as GATK; None without PL."""
+    pl = call['PL'] if 'PL' in call else None
+    if not pl or any(v is None for v in pl) or len(pl) < 2:
+        return None
+    lowest = sorted(pl)
+    return min(99, lowest[1] - lowest[0])
+
+
 def first_value(value):
     return value[0] if isinstance(value, (tuple, list)) else value
 
@@ -328,6 +362,7 @@ def site_filters(record, header, s, blacklist):
         if value is not None and float(value) >= float(s.get('known_variant_min', '1')):
             known = True
     is_indel = len(record.alts[0]) > 1 or len(record.ref) > 1
+    split_ma = is_split_multiallelic(record)
     if known:
         filters.append("KnownVariant")
     elif "MQ" not in record.info:
@@ -336,8 +371,10 @@ def site_filters(record, header, s, blacklist):
         filters.append('KnownVariant')
     elif record.qual < s['qual_min']:
         filters.append('BadQual')
-    elif len(record.alts) > 1:
-        filters.append('MultiAllelic')
+    elif len(record.alts) > 1 or (split_ma and not s['ma_rescue']):
+        filters.append('MultiAllelic')         # S9: a split record counts as multi-allelic unless rescue is on
+    elif split_ma and record.alts[0] == '*':
+        filters.append('SpanningDeletion')
     elif record.info['MQ'] < int(s['mq']):
         filters.append('BadMQ')
     elif chrom in blacklist and record.pos in blacklist[chrom]:
@@ -347,10 +384,13 @@ def site_filters(record, header, s, blacklist):
     return filters
 
 
-def sample_quality_control(record, filters, s, normals):
+def sample_quality_control(record, filters, s, normals, ma=False):
     """
     Genotype-based QC per sample (v3 sample_quality_control). Sets FORMAT/FT, may add a filter and INFO fields.
     Returns True if the record goes on to the BAM check.
+    ma (S9, one allele of a split multi-allelic record): a genotype with a missing allele (another allele, '0/.')
+    counts as NoGenoType - so a control carrying another allele removes the record - and GQ comes from the
+    record's own PL instead of the GQ inherited from the original record.
     """
     qc = collections.defaultdict(dict)
     no_sample_evidence = 0
@@ -367,7 +407,9 @@ def sample_quality_control(record, filters, s, normals):
         gt = gt_string(call)
         dp = call['DP'] if 'DP' in call else None
         gq = call['GQ'] if 'GQ' in call else None
-        if gt == './.' or gt == '.|.':
+        if ma:
+            gq = gq_from_pl(call)
+        if gt == './.' or gt == '.|.' or (ma and gt is not None and '.' in gt):
             qc[is_sample][name] = 'NoGenoType'
         elif dp is None or dp < int(s['coverage']):
             qc[is_sample][name] = 'LowCov'
@@ -456,8 +498,11 @@ def check_pileupread(pileupread, s):
 
 
 def count_reads(bam, record, s):
-    """(dv, dr, dx): reads with the variant, with the reference, with another indel at the position."""
-    dv = dr = dx = 0
+    """
+    (dv, dr, dx, do): reads with the variant, with the reference, with another indel at the position (indels),
+    with another base (SNVs).
+    """
+    dv = dr = dx = do = 0
     ref = record.ref
     alt = record.alts[0]
     for column in bam.pileup(record.chrom, record.pos - 1, record.pos, truncate=True, stepper='nofilter',
@@ -471,6 +516,8 @@ def count_reads(bam, record, s):
                     dr += 1
                 elif base == alt:
                     dv += 1
+                else:
+                    do += 1
             else:
                 if len(ref) > 1 and len(alt) == 1:            # deletion
                     is_alt = read.indel * -1 == len(ref) - 1
@@ -484,13 +531,15 @@ def count_reads(bam, record, s):
                     dr += 1
                 else:
                     dx += 1
-    return dv, dr, dx
+    return dv, dr, dx, do
 
 
-def calculate_vaf(record, filters, s, normals, bams):
+def calculate_vaf(record, filters, s, normals, bams, ma=False):
     """
     BAM-based VAF per sample (v3 calculate_vaf). bams: list of (AlignmentFile, read-group sample name).
     Results are applied in VCF column order, so the output does not depend on the order of the BAMs.
+    ma (S9): reads with another allele count in the VAF denominator (allele-aware VAF), a carrier needs at least
+    max(min_alt_reads, ma_min_alt_reads) variant reads and at most ma_max_other_reads reads of another allele.
     """
     record_vaf = {}
     vaf_info = collections.defaultdict(lambda: collections.defaultdict(list))
@@ -501,29 +550,35 @@ def calculate_vaf(record, filters, s, normals, bams):
     counts = {}
     control_dx = 0
     for bam, sample_name in bams:
-        dv, dr, dx = count_reads(bam, record, s)
+        dv, dr, dx, do = count_reads(bam, record, s)
         if sample_name in normals:
             control_dx += dx        # reads with another indel at the position, in the control BAM(s) only
-        if dv + dr > 0:
-            counts[sample_name] = (dv, dr)
+        other = (dx + do) if ma else 0
+        if dv + dr + other > 0:
+            counts[sample_name] = (dv, dr, other)
+    min_alt = max(s['min_alt_reads'], s['ma_min_alt_reads']) if ma else s['min_alt_reads']
 
     for name, call in record.samples.items():
         call['VAF'] = None
         call['CAD'] = None
         if name not in counts:
             continue
-        dv, dr = counts[name]
+        dv, dr, other = counts[name]
         sample = name not in normals
-        vaf = float("{0:.2f}".format(dv / float(dv + dr)))
+        depth = dv + dr + other
+        vaf = float("{0:.2f}".format(dv / float(depth)))
         if vaf > absent and sample:
             record_vaf[name] = vaf
         ft = get_ft(call)
-        if float(dv + dr) < int(s['coverage']):
+        if float(depth) < int(s['coverage']):
             ft = 'LowCov'
             qc[sample][name] = 'LowCov'
-        elif sample and 0 < dv < s['min_alt_reads']:
+        elif sample and 0 < dv < min_alt:
             ft = 'LowAltReads'                # S10: too few variant reads to count the cell as a carrier
             qc[sample][name] = 'LowAltReads'
+        elif ma and sample and dv > 0 and other > s['ma_max_other_reads']:
+            ft = 'OtherAllele'                # S9: the carrier also shows another allele
+            qc[sample][name] = 'OtherAllele'
         else:
             qc[sample][name] = ft
         call['VAF'] = vaf
@@ -586,8 +641,18 @@ def parse_contig(task):
             filters = [f for f in record.filter.keys() if f != 'PASS']
             if not filters:
                 filters = site_filters(record, vcf.header, s, blacklist)
-                if not filters and sample_quality_control(record, filters, s, normals):
-                    for sample, vaf in calculate_vaf(record, filters, s, normals, bams).items():
+                ma = s['ma_rescue'] and is_split_multiallelic(record)
+                if not filters and sample_quality_control(record, filters, s, normals, ma):
+                    record_vaf = calculate_vaf(record, filters, s, normals, bams, ma)
+                    if ma and not filters:
+                        # S9 rule R1: rescued only with a clonal carrier that passed every per-allele check
+                        clonal = set(record.info.get('CLONAL_SAMPLE_NAMES', ()))
+                        passed = set(record.info.get('PASS_QC_SAMPLE_NAMES', ()))
+                        if clonal & passed:
+                            record.info['MA_RESCUED'] = True
+                        else:
+                            filters.append('MultiAllelic')
+                    for sample, vaf in record_vaf.items():
                         if not filters or filters == ['NoClonalSample']:
                             contig_vaf[sample].append(vaf)
                 set_filters(record, filters)
@@ -756,7 +821,8 @@ def main(argv=None):
         contigs = [(name, contig.length or 0) for name, contig in vcf.header.contigs.items()]
     by_size = [name for name, _ in sorted(contigs, key=lambda c: c[1], reverse=True)]
 
-    cfg_filters = {'SMuRF': {k: s[k] for k in ('mq', 'qual_min', 'coverage', 'min_alt_reads', 'known_variant_desc')}}
+    cfg_filters = {'SMuRF': {k: s[k] for k in ('mq', 'qual_min', 'coverage', 'min_alt_reads', 'known_variant_desc',
+                                               'ma_rescue', 'ma_min_alt_reads', 'ma_max_other_reads')}}
     tasks = [(contig, vcf_path, s, cfg_filters, cmdline, args.normal, bam_list, blacklist) for contig in by_size]
     vaf_dict = collections.defaultdict(list)
     # A failing worker raises here and stops the run (v3 could hang or silently miss a contig)
