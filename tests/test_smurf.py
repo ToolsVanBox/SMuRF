@@ -271,3 +271,24 @@ def test_multiallelic_rescue(data, tmp_path):
     # rescued alleles reach the per-sample VCF of their carrier
     _, _, cell1 = vcfcompare.read_vcf(str(tmp_path / "fixes_Cell1.SMuRF.filtered.vcf"))
     assert {("3", 100), ("3", 300)} <= {r["site"][:2] for r in cell1}
+
+
+def test_id_rule_without_known_variant_keys(data, tmp_path):
+    # thresholds.ini-style config without the v3 known_variant_* keys: a record with an ID must not crash SMuRF
+    # (v3: KeyError) and is not filtered for its ID
+    path = tmp_path / "config_no_known.ini"
+    text = (data / "config.ini").read_text()
+    text = "\n".join(l for l in text.splitlines() if not l.startswith(("known_variant_flag_ids", "know_variant"))) + "\n"
+    path.write_text(text)
+    result = run_smurf(data, tmp_path, config=path)
+    assert result.returncode == 0, result.stderr
+    assert filters_by_pos(tmp_path / "test.SMuRF.vcf")[("1", 2100)] == {"PASS"}       # ID rs123
+
+
+def test_id_rule_explicitly_on(data, tmp_path):
+    path = tmp_path / "config_id_rule.ini"
+    path.write_text((data / "config.ini").read_text().replace(
+        "known_variant_flag_ids = dbNSFP_ExAC_AF dbNSFP_1000Gp3_AF GoNLv5AF", "known_variant_flag_ids ="))
+    result = run_smurf(data, tmp_path, config=path)
+    assert result.returncode == 0, result.stderr
+    assert filters_by_pos(tmp_path / "test.SMuRF.vcf")[("1", 2100)] == {"KnownVariant"}  # v3 behaviour, key empty

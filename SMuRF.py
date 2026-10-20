@@ -338,6 +338,15 @@ def first_value(value):
     return value[0] if isinstance(value, (tuple, list)) else value
 
 
+def id_rule(s):
+    """
+    v3's 'a record with an ID (not COSMIC) is a known variant': active only when known_variant_flag_ids is present
+    and empty, and no population-frequency key (known_variant_info) is set. v3 crashed with a KeyError on a record
+    with an ID when the key was absent; now an absent key means the rule is off.
+    """
+    return not s.get('known_variant_info', '').strip() and s.get('known_variant_flag_ids') == ''
+
+
 def site_filters(record, header, s, blacklist):
     """Site-level checks of v3 (the if/elif chain); returns the filter list, empty = continue to sample QC."""
     filters = []
@@ -367,7 +376,7 @@ def site_filters(record, header, s, blacklist):
         filters.append("KnownVariant")
     elif "MQ" not in record.info:
         filters.append("NoMQtag")
-    elif record.id and "COSM" not in record.id and s['known_variant_flag_ids'] == '':
+    elif record.id and "COSM" not in record.id and id_rule(s):
         filters.append('KnownVariant')
     elif record.qual < s['qual_min']:
         filters.append('BadQual')
