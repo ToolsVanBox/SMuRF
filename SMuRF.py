@@ -111,6 +111,9 @@ def parse_args(argv=None):
     parser.add_argument('-t', '--threads', type=int, help='Number of threads', default=8, required=False)
     parser.add_argument('-c', '--config', default=os.path.dirname(os.path.abspath(__file__)) + "/config.ini", type=str,
                         help='Give the full path to your own ini file (default: %(default)s)')
+    parser.add_argument('--blacklist', type=str,
+                        help='Blacklist file(s) (.bed or .vcf, comma separated); overrides `blacklist` in the config, '
+                             'so the config can be the same on every system')
     parser.add_argument('-s', '--split_samples', action='store_true',
                         help='Also write one VCF per (non-control) sample: <input>_<sample>.SMuRF.filtered.vcf with the '
                              'PASS records in which the sample is clonal and passed QC')
@@ -735,7 +738,7 @@ def main(argv=None):
     with pysam.VariantFile(vcf_path) as vcf:
         n_samples = len(vcf.header.samples)
     s = config_values(cfg, n_samples)
-    blacklist = create_blacklist(s['blacklist'])
+    blacklist = create_blacklist(args.blacklist or s['blacklist'])
     bam_list = [(bam, get_sample_name(bam)) for bam in args.bam]
     cmdline = get_command_line(args)
     with pysam.VariantFile(vcf_path) as vcf:

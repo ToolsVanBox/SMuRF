@@ -7,6 +7,7 @@ SMuRF tests on synthetic data (tests/make_test_data.py). Run from the repository
 - test_indel_switch: indel = False filters indels (S4).
 - test_split_samples: per-sample VCFs with exact name matching (S2).
 - test_qual_* / test_min_alt_reads: batch-size-adjusted site QUAL and minimum variant reads per carrier (S10).
+- test_blacklist_option: --blacklist overrides the config's blacklist (S1).
 - test_config_environment: environment variables differing only in case do not crash SMuRF, and the environment is
   not copied into SMuRF_config.ini.
 """
@@ -191,3 +192,13 @@ def test_min_alt_reads(data, tmp_path):
     _, _, cell1 = vcfcompare.read_vcf(str(tmp_path / "fixes_Cell1.SMuRF.filtered.vcf"))
     sites = {x["site"][:2] for x in cell1}
     assert ("1", 2800) not in sites and ("2", 1450) in sites    # 1 variant read: not a carrier; 10 reads: carrier
+
+
+def test_blacklist_option(data, tmp_path):
+    bed = tmp_path / "other_blacklist.bed"
+    bed.write_text("1\t899\t900\n")
+    result = run_smurf(data, tmp_path, extra_args=["--blacklist", str(bed)])
+    assert result.returncode == 0, result.stderr
+    filters = filters_by_pos(tmp_path / "test.SMuRF.vcf")
+    assert filters[("1", 900)] == {"BlackList"}      # was NoSampleEvidence
+    assert filters[("1", 700)] == {"PASS"}           # was BlackList with the config's blacklist
