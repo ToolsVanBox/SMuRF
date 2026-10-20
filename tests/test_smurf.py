@@ -6,6 +6,7 @@ SMuRF tests on synthetic data (tests/make_test_data.py). Run from the repository
 - test_bam_order_*: OverlappingIndelInControl from the control BAM(s) only, independent of the BAM order (S3).
 - test_indel_switch: indel = False filters indels (S4).
 - test_split_samples: per-sample VCFs with exact name matching (S2).
+- test_qual_* / test_min_alt_reads: batch-size-adjusted site QUAL and minimum variant reads per carrier (S10).
 - test_config_environment: environment variables differing only in case do not crash SMuRF, and the environment is
   not copied into SMuRF_config.ini.
 """
@@ -146,3 +147,47 @@ def test_split_samples(data, tmp_path):
     # 1:1500 is clonal in Cell1 but Cell1 failed QC there (BAM coverage 4): not in Cell1's file
     _, _, cell1 = vcfcompare.read_vcf(str(tmp_path / "test_Cell1.SMuRF.filtered.vcf"))
     assert ("1", 1500) not in {r["site"][:2] for r in cell1}
+
+
+def config_with(data, tmp_path, extra):
+    """Copy of the test config with extra [SMuRF] lines."""
+    path = tmp_path / "config_extra.ini"
+    path.write_text((data / "config.ini").read_text().replace("qual = 100\n", "qual = 100\n" + extra))
+    return path
+
+
+def info_of(path, site):
+    _, _, records = vcfcompare.read_vcf(str(path))
+    return next(r for r in records if r["site"][:2] == site)
+
+
+def test_s10_defaults_unchanged(data, tmp_path):
+    result = run_smurf(data, tmp_path, vcf="fixes.vcf.gz")
+    assert result.returncode == 0, result.stderr
+    filters = filters_by_pos(tmp_path / "fixes.SMuRF.vcf")
+    assert filters[("1", 2900)] == {"PASS"} and filters[("2", 1450)] == {"PASS"}   # fixed qual = 100
+    r = info_of(tmp_path / "fixes.SMuRF.vcf", ("1", 2800))
+    assert filters[("1", 2800)] == {"PASS"} and "Cell1" in r["INFO"]["PASS_QC_SAMPLE_NAMES"]
+
+
+def test_qual_batch_adjusted(data, tmp_path):
+    result = run_smurf(data, tmp_path, vcf="fixes.vcf.gz", config=config_with(data, tmp_path, "qual_ref = 110\n"))
+    assert result.returncode == 0, result.stderr
+    filters = filters_by_pos(tmp_path / "fixes.SMuRF.vcf")
+    assert filters[("1", 2900)] == {"BadQual"}       # 101.25 < 110 - 10 x log10(4 samples) = 103.98
+    assert filters[("2", 1450)] == {"PASS"}          # 105.25
+    assert "##SMuRFQualMin=103.98" in (tmp_path / "fixes.SMuRF.vcf").read_text()
+
+
+def test_min_alt_reads(data, tmp_path):
+    result = run_smurf(data, tmp_path, vcf="fixes.vcf.gz", config=config_with(data, tmp_path, "min_alt_reads = 2\n"),
+                       extra_args=["--split_samples"])
+    assert result.returncode == 0, result.stderr
+    r = info_of(tmp_path / "fixes.SMuRF.vcf", ("1", 2800))
+    assert r["FILTER"] == {"PASS"}                               # the site itself still passes (other cells PASS)
+    assert r["FORMAT"]["Cell1"]["FT"] == ("LowAltReads",)
+    assert "Cell1" not in r["INFO"].get("PASS_QC_SAMPLE_NAMES", ())
+    assert "Cell1" in r["INFO"]["CLONAL_SAMPLE_NAMES"]           # VAF classes unchanged
+    _, _, cell1 = vcfcompare.read_vcf(str(tmp_path / "fixes_Cell1.SMuRF.filtered.vcf"))
+    sites = {x["site"][:2] for x in cell1}
+    assert ("1", 2800) not in sites and ("2", 1450) in sites    # 1 variant read: not a carrier; 10 reads: carrier

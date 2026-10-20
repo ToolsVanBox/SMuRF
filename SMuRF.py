@@ -16,6 +16,7 @@ they are fixed one by one in later commits, each with its own test.
 """
 import argparse
 import collections
+import math
 import configparser
 import gzip
 import multiprocessing as mp
@@ -75,7 +76,7 @@ def new_filters(cfg):
     return [
         ('KnownVariant', 'Variant has already an ID, excluding COSMIC_IDs'),
         ('BadMQ', 'Variant with MQ <' + str(s['mq'])),
-        ('BadQual', 'Variant with a QUAL <' + str(s['qual'])),
+        ('BadQual', 'Variant with a QUAL <' + str(s['qual_min'])),
         ('MultiAllelic', 'Variant has multiple alternative alleles'),
         ('BlackList', 'Variant exists in a blacklist'),
         ('Indel', 'Variant is an indel'),
@@ -95,7 +96,8 @@ def new_filters(cfg):
         ('isRef', 'Genotype is a reference (i.e. reference 0/0)'),
         ('isVariant', 'Genotype is a variant (i.e. not reference 0/0)'),
         ('LowGQ', 'Variant has a low genome quality for this sample/control'),
-    ]
+    ] + ([('LowAltReads', 'Sample has fewer than ' + str(s['min_alt_reads']) + ' reads with the variant (sample only)')]
+         if s['min_alt_reads'] > 0 else [])
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -152,9 +154,20 @@ def write_config(cfg, path):
         out.write(fh)
 
 
-def config_values(cfg):
-    """Plain dict of the [SMuRF] settings, picklable for the worker processes."""
-    return {key: cfg['SMuRF'][key] for key in cfg._sections['SMuRF']}
+def config_values(cfg, n_samples):
+    """
+    Plain dict of the [SMuRF] settings (picklable for the worker processes), plus the derived values:
+    - qual_min: with `qual_ref`, the batch-size-adjusted site QUAL cutoff qual_ref - 10 x log10(N samples in the
+      VCF); without it, `qual` (v3 behaviour);
+    - min_alt_reads: minimum reads with the variant for a sample to count as a carrier (0 = no minimum, v3).
+    """
+    s = {key: cfg['SMuRF'][key] for key in cfg._sections['SMuRF']}
+    if s.get('qual_ref', '').strip():
+        s['qual_min'] = round(float(s['qual_ref']) - 10 * math.log10(max(1, n_samples)), 2)
+    else:
+        s['qual_min'] = float(s['qual'])
+    s['min_alt_reads'] = int(s.get('min_alt_reads', '0') or 0)
+    return s
 
 
 def get_command_line(args):
@@ -199,6 +212,7 @@ def add_header_lines(header, cfg, cmdline):
         if key not in header.info:
             header.info.add(key, 1, 'String', desc)
     header.add_meta('SMuRFCmd', cmdline)
+    header.add_meta('SMuRFQualMin', str(cfg['SMuRF']['qual_min']))
     for key, typ, desc in NEW_FORMATS:
         if key not in header.formats:
             header.formats.add(key, '.', typ, desc)
@@ -306,7 +320,7 @@ def site_filters(record, header, s, blacklist):
         filters.append("NoMQtag")
     elif record.id and "COSM" not in record.id and s['known_variant_flag_ids'] == '':
         filters.append('KnownVariant')
-    elif record.qual < int(s['qual']):
+    elif record.qual < s['qual_min']:
         filters.append('BadQual')
     elif len(record.alts) > 1:
         filters.append('MultiAllelic')
@@ -493,6 +507,9 @@ def calculate_vaf(record, filters, s, normals, bams):
         if float(dv + dr) < int(s['coverage']):
             ft = 'LowCov'
             qc[sample][name] = 'LowCov'
+        elif sample and 0 < dv < s['min_alt_reads']:
+            ft = 'LowAltReads'                # S10: too few variant reads to count the cell as a carrier
+            qc[sample][name] = 'LowAltReads'
         else:
             qc[sample][name] = ft
         call['VAF'] = vaf
@@ -711,11 +728,13 @@ def main(argv=None):
     args = parse_args(argv)
     cfg = read_config(args.config)
     write_config(cfg, 'SMuRF_config.ini')
-    s = config_values(cfg)
     vcf_name = os.path.basename(args.input).replace(".vcf.gz", "")
     os.makedirs(TMP_DIR, exist_ok=True)
 
     vcf_path = prepare_input(args.input)
+    with pysam.VariantFile(vcf_path) as vcf:
+        n_samples = len(vcf.header.samples)
+    s = config_values(cfg, n_samples)
     blacklist = create_blacklist(s['blacklist'])
     bam_list = [(bam, get_sample_name(bam)) for bam in args.bam]
     cmdline = get_command_line(args)
@@ -723,7 +742,7 @@ def main(argv=None):
         contigs = [(name, contig.length or 0) for name, contig in vcf.header.contigs.items()]
     by_size = [name for name, _ in sorted(contigs, key=lambda c: c[1], reverse=True)]
 
-    cfg_filters = {'SMuRF': {k: s[k] for k in ('mq', 'qual', 'coverage')}}
+    cfg_filters = {'SMuRF': {k: s[k] for k in ('mq', 'qual_min', 'coverage', 'min_alt_reads')}}
     tasks = [(contig, vcf_path, s, cfg_filters, cmdline, args.normal, bam_list, blacklist) for contig in by_size]
     vaf_dict = collections.defaultdict(list)
     # A failing worker raises here and stops the run (v3 could hang or silently miss a contig)

@@ -78,6 +78,9 @@ RECORDS = [
 FIX_RECORDS = [
     rec("2", 1100, kind="del1", Cell1=HET, Cell2=("0/0", 20, 40, (15, 0, 5))),   # other indel in a CELL only
     rec("2", 1300, kind="ins2", Cell1=HET, NORMAL=("0/0", 30, 60, (25, 0, 5))),  # other indel in the control
+    rec("1", 2800, Cell1=("0/1", 20, 99, (4, 1, 0))),                            # clonal (VAF 0.2) with 1 ALT read
+    rec("1", 2900, qual=101, Cell1=HET),           # QUAL 101.25: >= 100, < 110 - 10 x log10(4) = 103.98
+    rec("2", 1450, qual=105, Cell1=HET),           # QUAL 105.25: passes both
 ]
 
 BLACKLIST = [("1", 700)]
@@ -182,7 +185,9 @@ def write_vcf(out_dir, records, allele_list, name="test"):
               '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Depth">',
               '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Genotype quality">',
               "\t".join(["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT"] + SAMPLES)]
-    for r, (ref_allele, alt_alleles) in zip(records, allele_list):
+    order = {n: i for i, (n, _) in enumerate(CONTIGS)}
+    rows = sorted(zip(records, allele_list), key=lambda x: (order[x[0]["contig"]], x[0]["pos"]))   # tabix needs order
+    for r, (ref_allele, alt_alleles) in rows:
         dp = sum((g[1] or 0) for g in r["gts"].values())
         info = ["DP={}".format(dp)]
         if r["mq"] is not None:
