@@ -68,3 +68,16 @@ New options, all optional - without them the output is the same as v3:
 
 Also fixed: `indel = False` works; OverlappingIndelInControl uses the control BAM(s) in any order; a failing
 worker stops the run; `SMuRF_config.ini` no longer contains the environment.
+
+### Release v4.0.0 (after the real-data check, tests/README.md)
+
+```bash
+git clone -b pysam-port <smurf_full.bundle or the GitHub repo> SMuRF_v4 && cd SMuRF_v4
+# set __version__ = 'v4.0.0' in SMuRF.py, commit, tag v4.0.0
+docker build -t vanboxtelbioinformatics/smurf:4.0.0 .
+docker run --rm --entrypoint sh vanboxtelbioinformatics/smurf:4.0.0 -c "pip install -q pytest && python -m pytest -q tests"   # all pass
+docker push vanboxtelbioinformatics/smurf:4.0.0
+docker tag vanboxtelbioinformatics/smurf:4.0.0 <artifact_registry_path>/smurf:4.0.0      # the shared GCP registry
+docker push <artifact_registry_path>/smurf:4.0.0
+```
+PTATO 2.0.0 (branch smurf-v4) uses `smurf:4.0.0`: Singularity pulls it from Docker Hub, GCP from the registry.
