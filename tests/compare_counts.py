@@ -67,6 +67,7 @@ def compare(a_path, b_path):
     filt = collections.Counter()
     info_keys = collections.Counter()
     fmt_keys = collections.Counter()
+    info_examples = collections.defaultdict(list)
     print("comparison\tA = %s, B = %s" % (os.path.basename(a_path), os.path.basename(b_path)))
     print("samples_equal\t%s\t(%d samples)" % (a_samples == b_samples, len(a_samples)))
     for d in sorted(a_defs - b_defs):
@@ -90,6 +91,8 @@ def compare(a_path, b_path):
             for k in set(ra[4]) | set(rb[4]):
                 if ra[4].get(k) != rb[4].get(k):
                     info_keys[k] += 1
+                    if len(info_examples[k]) < 5:       # values only, no position
+                        info_examples[k].append((ra[4].get(k), rb[4].get(k)))
         if ra[5] != rb[5]:
             same = False
             for ca, cb in zip(ra[5], rb[5]):
@@ -110,6 +113,8 @@ def compare(a_path, b_path):
         print("FILTER_change\t%s\t%s\t%d" % (fa, fb, n))
     for k, n in info_keys.most_common():
         print("INFO_key_differs\t%s\t%d" % (k, n))
+        for va, vb in info_examples[k]:
+            print("INFO_example\t%s\tA=%s\tB=%s" % (k, va, vb))
     for k, n in fmt_keys.most_common():
         print("FORMAT_key_differs\t%s\t%d\t(sample values)" % (k, n))
     return 0 if out['differ'] == 0 and rest_a == 0 and rest_b == 0 else 2

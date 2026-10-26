@@ -25,7 +25,9 @@ def _norm_value(value):
     out = []
     for v in value.split(','):
         try:
-            out.append(round(float(v), 6))
+            f = float(v)
+            # NaN (e.g. GATK's InbreedingCoeff=NaN) is not equal to itself: compare it as a label
+            out.append('nan' if math.isnan(f) else round(f, 6))
         except ValueError:
             out.append(v)
     return tuple(out)
