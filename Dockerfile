@@ -9,4 +9,6 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && pip install --no-cache-dir -r requirements.txt
 COPY . .
 
-ENTRYPOINT [ "python", "SMuRF.py"]
+# No ENTRYPOINT: Nextflow with Docker (Google Batch) starts the container with its own command, which Docker would
+# append to an entrypoint (SMuRF then saw "/bin/bash ..." as its arguments and stopped with exit 2). Run as
+#   docker run <image> python /smurf/SMuRF.py -i ... -b ...

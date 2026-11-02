@@ -28,7 +28,7 @@ import warnings
 
 import pysam
 
-__version__ = 'v4.0.0'
+__version__ = 'v4.0.1'
 
 TMP_DIR = 'SMuRF_tmp'
 

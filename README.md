@@ -69,12 +69,16 @@ New options, all optional - without them the output is the same as v3:
 Also fixed: `indel = False` works; OverlappingIndelInControl uses the control BAM(s) in any order; a failing
 worker stops the run; `SMuRF_config.ini` no longer contains the environment.
 
+### v4.0.1
+Image only: no ENTRYPOINT (with Docker, Nextflow's own command was appended to it and SMuRF stopped with exit 2 on
+Google Batch). Code identical to v4.0.0. Run the image as `docker run <image> python /smurf/SMuRF.py ...`.
+
 ### Release v4.0.0 (after the real-data check, tests/README.md)
 
 ```bash
 git clone -b pysam-port <smurf_full.bundle or the GitHub repo> SMuRF_v4 && cd SMuRF_v4
 # set __version__ = 'v4.0.0' in SMuRF.py, commit, tag v4.0.0
-docker build -t vanboxtelbioinformatics/smurf:4.0.0 .
+docker build -t vanboxtelbioinformatics/smurf:4.0.0 .     # 4.0.1: same steps with 4.0.1
 docker run --rm --entrypoint sh vanboxtelbioinformatics/smurf:4.0.0 -c "pip install -q pytest && python -m pytest -q tests"   # all pass
 docker push vanboxtelbioinformatics/smurf:4.0.0
 docker tag vanboxtelbioinformatics/smurf:4.0.0 <artifact_registry_path>/smurf:4.0.0      # the shared GCP registry
