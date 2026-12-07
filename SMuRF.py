@@ -12,6 +12,7 @@ Outputs (in the working directory): <input>.SMuRF.vcf.gz + .tbi (all records, wi
 
 v4.1.0: compressed all-records VCF; only contigs with records are processed and each gets only its own blacklist
 positions; timing per run on stderr. Same records as v4.0.1.
+v4.2.0: count_fragments option; a read with the site at its first base is used (records can differ).
 
 v4.0.0: VCF handling with pysam (PyVCF 0.6.8 is unmaintained and does not install on current Python). The filter
 logic is the same as v3.0.3 (tests/test_equivalence.py); known v3 issues are kept on purpose and marked "v3:" -
@@ -32,7 +33,7 @@ import warnings
 
 import pysam
 
-__version__ = 'v4.1.0'
+__version__ = 'v4.2.0'
 
 TMP_DIR = 'SMuRF_tmp'
 
@@ -80,6 +81,7 @@ NEW_INFOS = [
 
 def new_filters(cfg):
     s = cfg['SMuRF']
+    unit = 'fragments' if s['count_fragments'] else 'reads'
     return [
         ('KnownVariant', 'Known population variant (' + s['known_variant_desc'] + ')'),
         ('BadMQ', 'Variant with MQ <' + str(s['mq'])),
@@ -103,13 +105,13 @@ def new_filters(cfg):
         ('isRef', 'Genotype is a reference (i.e. reference 0/0)'),
         ('isVariant', 'Genotype is a variant (i.e. not reference 0/0)'),
         ('LowGQ', 'Variant has a low genome quality for this sample/control'),
-    ] + ([('LowAltReads', 'Sample has fewer than ' + str(s['min_alt_reads']) + ' reads with the variant (sample only)'
+    ] + ([('LowAltReads', 'Sample has fewer than ' + str(s['min_alt_reads']) + ' ' + unit + ' with the variant (sample only)'
              + ('; split multi-allelic records: ' + str(max(s['min_alt_reads'], s['ma_min_alt_reads']))
                 if s['ma_rescue'] else ''))]
          if s['min_alt_reads'] > 0 or s['ma_rescue'] else []) + (
         [('SpanningDeletion', 'Split multi-allelic record of a spanning deletion allele (*)'),
          ('OtherAllele', 'Split multi-allelic record: sample has more than ' + str(s['ma_max_other_reads']) +
-          ' reads with another allele (sample only)')] if s['ma_rescue'] else [])
+          ' ' + unit + ' with another allele (sample only)')] if s['ma_rescue'] else [])
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -182,6 +184,7 @@ def config_values(cfg, n_samples):
     else:
         s['qual_min'] = float(s['qual'])
     s['min_alt_reads'] = int(s.get('min_alt_reads', '0') or 0)
+    s['count_fragments'] = as_bool(s.get('count_fragments', 'False'))
     s['ma_rescue'] = as_bool(s.get('multiallelic_rescue', 'False'))
     s['ma_min_alt_reads'] = int(s.get('ma_min_alt_reads', '2') or 0)
     s['ma_max_other_reads'] = int(s.get('ma_max_other_reads', '0') or 0)
@@ -235,6 +238,7 @@ def add_header_lines(header, cfg, cmdline):
             header.info.add(key, 1, 'String', desc)
     header.add_meta('SMuRFCmd', cmdline)
     header.add_meta('SMuRFQualMin', str(cfg['SMuRF']['qual_min']))
+    header.add_meta('SMuRFCountUnit', 'fragment' if cfg['SMuRF']['count_fragments'] else 'read')
     for key, typ, desc in NEW_FORMATS:
         if key not in header.formats:
             header.formats.add(key, '.', typ, desc)
@@ -504,7 +508,7 @@ def check_pileupread(pileupread, s):
         return False
     if pileupread.is_refskip:
         return False
-    if not pileupread.query_position:                      # v3: also skips query position 0
+    if pileupread.query_position is None:                  # v3 also skipped query position 0 (first base)
         return False
     if pileupread.alignment.mapping_quality < int(s['mapq']):
         return False
@@ -513,12 +517,30 @@ def check_pileupread(pileupread, s):
     return True
 
 
+def classify_read(read, ref, alt):
+    """The read's allele at the site: 'v' variant, 'r' reference, 'o' another base (SNV), 'x' another indel."""
+    if len(ref) == 1 and len(alt) == 1:               # SNV
+        base = read.alignment.query_sequence[read.query_position]
+        return 'r' if base == ref else 'v' if base == alt else 'o'
+    if len(ref) > 1 and len(alt) == 1:                # deletion
+        is_alt = read.indel * -1 == len(ref) - 1
+    elif len(ref) == 1 and len(alt) > 1:              # insertion
+        is_alt = read.indel == len(alt) - 1
+    else:                                             # other indel
+        is_alt = read.indel == len(alt) - len(ref)
+    return 'v' if is_alt else 'r' if read.indel == 0 else 'x'
+
+
 def count_reads(bam, record, s):
     """
     (dv, dr, dx, do): reads with the variant, with the reference, with another indel at the position (indels),
     with another base (SNVs).
+    With count_fragments, reads with the same name (the two mates, supplementary alignments) are one DNA molecule and
+    count once. A fragment whose reads disagree counts as neither variant nor reference; it still counts in dx if one
+    of its reads has another indel (OverlappingIndelInControl), else in do.
     """
-    dv = dr = dx = do = 0
+    counts = dict.fromkeys('vrxo', 0)
+    fragments = collections.defaultdict(set)
     ref = record.ref
     alt = record.alts[0]
     for column in bam.pileup(record.chrom, record.pos - 1, record.pos, truncate=True, stepper='nofilter',
@@ -526,28 +548,16 @@ def count_reads(bam, record, s):
         for read in column.pileups:
             if not check_pileupread(read, s):
                 continue
-            if len(ref) == 1 and len(alt) == 1:               # SNV
-                base = read.alignment.query_sequence[read.query_position]
-                if base == ref:
-                    dr += 1
-                elif base == alt:
-                    dv += 1
-                else:
-                    do += 1
+            if s['count_fragments']:
+                fragments[read.alignment.query_name].add(classify_read(read, ref, alt))
             else:
-                if len(ref) > 1 and len(alt) == 1:            # deletion
-                    is_alt = read.indel * -1 == len(ref) - 1
-                elif len(ref) == 1 and len(alt) > 1:          # insertion
-                    is_alt = read.indel == len(alt) - 1
-                else:                                         # other indel
-                    is_alt = read.indel == len(alt) - len(ref)
-                if is_alt:
-                    dv += 1
-                elif read.indel == 0:
-                    dr += 1
-                else:
-                    dx += 1
-    return dv, dr, dx, do
+                counts[classify_read(read, ref, alt)] += 1
+    for alleles in fragments.values():
+        if len(alleles) == 1:
+            counts[next(iter(alleles))] += 1
+        else:
+            counts['x' if 'x' in alleles else 'o'] += 1
+    return counts['v'], counts['r'], counts['x'], counts['o']
 
 
 def calculate_vaf(record, filters, s, normals, bams, ma=False):
@@ -866,7 +876,8 @@ def main(argv=None):
     by_size = [name for name, _ in sorted(contigs, key=lambda c: c[1], reverse=True)]
 
     cfg_filters = {'SMuRF': {k: s[k] for k in ('mq', 'qual_min', 'coverage', 'min_alt_reads', 'known_variant_desc',
-                                               'ma_rescue', 'ma_min_alt_reads', 'ma_max_other_reads')}}
+                                               'ma_rescue', 'ma_min_alt_reads', 'ma_max_other_reads',
+                                               'count_fragments')}}
     # each task gets only its own contig's blacklist positions
     tasks = [(contig, vcf_path, s, cfg_filters, cmdline, args.normal, bam_list,
               {key: blacklist[key] for key in [normalise_chrom(contig)] if key in blacklist}) for contig in by_size]

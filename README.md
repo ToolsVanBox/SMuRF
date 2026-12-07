@@ -52,6 +52,14 @@ Convert your vcf file to requested character encoding
 > iconv -f iso-8859-1 -t utf8 [FILE] > [OUTPUT]
 ```
 
+## v4.2.0
+
+**Results change:**
+- A read with the site at its first base is now counted (a bug since v3).
+- New ini option `count_fragments = True`: reads with the same name (mates, supplementary alignments) count once, so
+  `min_alt_reads = 2` needs two DNA molecules. Reads of one fragment that disagree count as neither variant nor
+  reference. Default `False` (count reads, as before).
+
 ## v4.1.0
 
 **Output change:** the all-records VCF is now `<input>.SMuRF.vcf.gz` with `.tbi` (was an uncompressed `.SMuRF.vcf`).

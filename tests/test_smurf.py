@@ -11,6 +11,7 @@ SMuRF tests on synthetic data (tests/make_test_data.py). Run from the repository
 - test_known_variant_*: KnownVariant from a population-frequency INFO key such as GNOMAD_COMMON (S7).
 - test_multiallelic_*: split multi-allelic records, rescue rule R1 (S9).
 - test_compressed_output: the all-records VCF is BGZF with a tabix index.
+- test_count_fragments / test_first_base: one DNA molecule counts once; a site at a read's first base is counted.
 - test_config_environment: environment variables differing only in case do not crash SMuRF, and the environment is
   not copied into SMuRF_config.ini.
 """
@@ -308,3 +309,41 @@ def test_compressed_output(data, tmp_path):
     with pysam.VariantFile(str(tmp_path / "test.SMuRF.vcf.gz")) as vcf:
         by_contig = [(r.chrom, r.pos) for c in ("1", "2") for r in vcf.fetch(c)]      # through the index
     assert everything == by_contig and len(everything) == len(make_test_data.RECORDS)
+
+
+def pileup_counts(tmp_path, reads, ref="A", alt="C", fragments=False):
+    """reads: (name, start, base at 0-based position 100); 50 bp reads."""
+    import SMuRF
+    path = str(tmp_path / "f.bam")
+    with pysam.AlignmentFile(path, "wb", header={"HD": {"VN": "1.6"}, "SQ": [{"SN": "1", "LN": 1000}]}) as bam:
+        for name, start, base in sorted(reads, key=lambda r: r[1]):
+            a = pysam.AlignedSegment()
+            a.query_name, a.reference_id, a.reference_start, a.mapping_quality = name, 0, start, 60
+            a.query_sequence = "".join(base if start + i == 100 else "G" for i in range(50))
+            a.cigartuples = [(0, 50)]
+            a.query_qualities = pysam.qualitystring_to_array("?" * 50)
+            bam.write(a)
+    pysam.index(path)
+    record = type("R", (), {"chrom": "1", "pos": 101, "ref": ref, "alts": (alt,)})
+    with pysam.AlignmentFile(path) as bam:
+        return SMuRF.count_reads(bam, record, {"mapq": 0, "base_phred_quality": 0, "count_fragments": fragments})
+
+
+def test_count_fragments(tmp_path):
+    reads = [("agree", 70, "C"), ("agree", 80, "C"),          # both mates variant
+             ("differ", 71, "C"), ("differ", 81, "A"),        # mates disagree
+             ("single", 72, "A")]
+    assert pileup_counts(tmp_path, reads) == (3, 2, 0, 0)                      # (variant, ref, other indel, other)
+    assert pileup_counts(tmp_path, reads, fragments=True) == (1, 1, 0, 1)
+
+
+def test_first_base(tmp_path):
+    assert pileup_counts(tmp_path, [("first", 100, "C")]) == (1, 0, 0, 0)     # v3: not counted
+
+
+def test_count_fragments_run(data, tmp_path):
+    # the test data has no read pairs: the same calls with and without the option
+    result = run_smurf(data, tmp_path, config=config_with(data, tmp_path, "count_fragments = True\n"))
+    assert result.returncode == 0, result.stderr
+    diffs = vcfcompare.compare(os.path.join(HERE, "expected", "test.SMuRF.vcf"), str(tmp_path / "test.SMuRF.vcf.gz"))
+    assert not diffs, "\n".join(diffs)
