@@ -10,9 +10,11 @@ SMuRF tests on synthetic data (tests/make_test_data.py). Run from the repository
 - test_blacklist_option: --blacklist overrides the config's blacklist (S1).
 - test_known_variant_*: KnownVariant from a population-frequency INFO key such as GNOMAD_COMMON (S7).
 - test_multiallelic_*: split multi-allelic records, rescue rule R1 (S9).
+- test_compressed_output: the all-records VCF is BGZF with a tabix index.
 - test_config_environment: environment variables differing only in case do not crash SMuRF, and the environment is
   not copied into SMuRF_config.ini.
 """
+import gzip
 import os
 import shutil
 import subprocess
@@ -24,6 +26,7 @@ import pytest
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 sys.path.insert(0, HERE)
+sys.path.insert(0, REPO)
 
 import make_test_data  # noqa: E402
 import vcfcompare  # noqa: E402
@@ -61,7 +64,8 @@ def test_equivalence(data, tmp_path, threads):
     result = run_smurf(data, tmp_path, threads=threads)
     assert result.returncode == 0, result.stderr
     for name in ("test.SMuRF.vcf", "test.SMuRF.filtered.vcf"):
-        diffs = vcfcompare.compare(os.path.join(HERE, "expected", name), str(tmp_path / name))
+        out = name if "filtered" in name else name + ".gz"
+        diffs = vcfcompare.compare(os.path.join(HERE, "expected", name), str(tmp_path / out))
         assert not diffs, "\n".join([name] + diffs)
     assert not (tmp_path / "SMuRF_tmp").exists()
 
@@ -95,7 +99,8 @@ def test_bam_order_does_not_change_output(data, tmp_path):
     result = run_smurf(data, tmp_path, bams=bams)
     assert result.returncode == 0, result.stderr
     for name in ("test.SMuRF.vcf", "test.SMuRF.filtered.vcf"):
-        diffs = vcfcompare.compare(os.path.join(HERE, "expected", name), str(tmp_path / name))
+        out = name if "filtered" in name else name + ".gz"
+        diffs = vcfcompare.compare(os.path.join(HERE, "expected", name), str(tmp_path / out))
         assert not diffs, "\n".join([name] + diffs)
 
 
@@ -108,7 +113,7 @@ def test_bam_order_overlapping_indel_in_control(data, tmp_path, order):
         bams = [b for b in bams if not b.endswith("Cell2.bam")] + [str(data / "Cell2.bam")]
     result = run_smurf(data, tmp_path, bams=bams, vcf="fixes.vcf.gz")
     assert result.returncode == 0, result.stderr
-    filters = filters_by_pos(tmp_path / "fixes.SMuRF.vcf")
+    filters = filters_by_pos(tmp_path / "fixes.SMuRF.vcf.gz")
     assert filters[("2", 1100)] == {"PASS"}                       # other indel only in a cell (v3: flagged if last BAM)
     assert filters[("2", 1300)] == {"OverlappingIndelInControl"}  # other indel in the control
 
@@ -119,8 +124,8 @@ def test_indel_switch(data, tmp_path):
     result = run_smurf(data, tmp_path, config=config)
     assert result.returncode == 0, result.stderr
     expected = filters_by_pos(os.path.join(HERE, "expected", "test.SMuRF.vcf"))
-    got = filters_by_pos(tmp_path / "test.SMuRF.vcf")
-    _, _, records = vcfcompare.read_vcf(str(tmp_path / "test.SMuRF.vcf"))
+    got = filters_by_pos(tmp_path / "test.SMuRF.vcf.gz")
+    _, _, records = vcfcompare.read_vcf(str(tmp_path / "test.SMuRF.vcf.gz"))
     indels = {r["site"][:2] for r in records if len(r["site"][2]) > 1 or len(r["site"][3].split(",")[0]) > 1}
     for pos, filt in expected.items():
         earlier = filt & {"KnownVariant", "NoMQtag", "BadQual", "MultiAllelic", "BadMQ", "BlackList", "LowQual"}
@@ -167,26 +172,26 @@ def info_of(path, site):
 def test_s10_defaults_unchanged(data, tmp_path):
     result = run_smurf(data, tmp_path, vcf="fixes.vcf.gz")
     assert result.returncode == 0, result.stderr
-    filters = filters_by_pos(tmp_path / "fixes.SMuRF.vcf")
+    filters = filters_by_pos(tmp_path / "fixes.SMuRF.vcf.gz")
     assert filters[("1", 2900)] == {"PASS"} and filters[("2", 1450)] == {"PASS"}   # fixed qual = 100
-    r = info_of(tmp_path / "fixes.SMuRF.vcf", ("1", 2800))
+    r = info_of(tmp_path / "fixes.SMuRF.vcf.gz", ("1", 2800))
     assert filters[("1", 2800)] == {"PASS"} and "Cell1" in r["INFO"]["PASS_QC_SAMPLE_NAMES"]
 
 
 def test_qual_batch_adjusted(data, tmp_path):
     result = run_smurf(data, tmp_path, vcf="fixes.vcf.gz", config=config_with(data, tmp_path, "qual_ref = 110\n"))
     assert result.returncode == 0, result.stderr
-    filters = filters_by_pos(tmp_path / "fixes.SMuRF.vcf")
+    filters = filters_by_pos(tmp_path / "fixes.SMuRF.vcf.gz")
     assert filters[("1", 2900)] == {"BadQual"}       # 101.25 < 110 - 10 x log10(4 samples) = 103.98
     assert filters[("2", 1450)] == {"PASS"}          # 105.25
-    assert "##SMuRFQualMin=103.98" in (tmp_path / "fixes.SMuRF.vcf").read_text()
+    assert "##SMuRFQualMin=103.98" in gzip.open(tmp_path / "fixes.SMuRF.vcf.gz", "rt").read()
 
 
 def test_min_alt_reads(data, tmp_path):
     result = run_smurf(data, tmp_path, vcf="fixes.vcf.gz", config=config_with(data, tmp_path, "min_alt_reads = 2\n"),
                        extra_args=["--split_samples"])
     assert result.returncode == 0, result.stderr
-    r = info_of(tmp_path / "fixes.SMuRF.vcf", ("1", 2800))
+    r = info_of(tmp_path / "fixes.SMuRF.vcf.gz", ("1", 2800))
     assert r["FILTER"] == {"PASS"}                               # the site itself still passes (other cells PASS)
     assert r["FORMAT"]["Cell1"]["FT"] == ("LowAltReads",)
     assert "Cell1" not in r["INFO"].get("PASS_QC_SAMPLE_NAMES", ())
@@ -201,7 +206,7 @@ def test_blacklist_option(data, tmp_path):
     bed.write_text("1\t899\t900\n")
     result = run_smurf(data, tmp_path, extra_args=["--blacklist", str(bed)])
     assert result.returncode == 0, result.stderr
-    filters = filters_by_pos(tmp_path / "test.SMuRF.vcf")
+    filters = filters_by_pos(tmp_path / "test.SMuRF.vcf.gz")
     assert filters[("1", 900)] == {"BlackList"}      # was NoSampleEvidence
     assert filters[("1", 700)] == {"PASS"}           # was BlackList with the config's blacklist
 
@@ -209,7 +214,7 @@ def test_blacklist_option(data, tmp_path):
 def test_known_variant_default_off(data, tmp_path):
     result = run_smurf(data, tmp_path, vcf="fixes.vcf.gz")
     assert result.returncode == 0, result.stderr
-    filters = filters_by_pos(tmp_path / "fixes.SMuRF.vcf")
+    filters = filters_by_pos(tmp_path / "fixes.SMuRF.vcf.gz")
     assert filters[("2", 1200)] == {"PASS"} and filters[("1", 2700)] == {"PASS"}
 
 
@@ -217,7 +222,7 @@ def test_known_variant_gnomad_common(data, tmp_path):
     config = config_with(data, tmp_path, "known_variant_info = GNOMAD_COMMON\nknown_variant_min = 1\n")
     result = run_smurf(data, tmp_path, vcf="fixes.vcf.gz", config=config)
     assert result.returncode == 0, result.stderr
-    filters = filters_by_pos(tmp_path / "fixes.SMuRF.vcf")
+    filters = filters_by_pos(tmp_path / "fixes.SMuRF.vcf.gz")
     assert filters[("2", 1200)] == {"KnownVariant"}  # GNOMAD_COMMON=1
     assert filters[("1", 2700)] == {"PASS"}          # GNOMAD_COMMON=0
     assert filters[("2", 1450)] == {"PASS"}          # no GNOMAD_COMMON
@@ -236,7 +241,7 @@ def ma_records(path):
 def test_multiallelic_default_not_rescued(data, tmp_path):
     result = run_smurf(data, tmp_path, vcf="fixes.vcf.gz")
     assert result.returncode == 0, result.stderr
-    recs = ma_records(tmp_path / "fixes.SMuRF.vcf")
+    recs = ma_records(tmp_path / "fixes.SMuRF.vcf.gz")
     assert len(recs) == 8
     assert all(r["FILTER"] == {"MultiAllelic"} for r in recs.values())    # as v3 for an unsplit record
 
@@ -246,7 +251,7 @@ def test_multiallelic_rescue(data, tmp_path):
     result = run_smurf(data, tmp_path, vcf="fixes.vcf.gz", config=config, extra_args=["--split_samples"])
     assert result.returncode == 0, result.stderr
     by_pos = {}
-    for (c, pos, alt), r in ma_records(tmp_path / "fixes.SMuRF.vcf").items():
+    for (c, pos, alt), r in ma_records(tmp_path / "fixes.SMuRF.vcf.gz").items():
         by_pos.setdefault(pos, []).append((alt, r))
     first = {pos: rs[0][1] for pos, rs in by_pos.items()}        # allele 1 (lines are in allele order)
     second = {pos: rs[1][1] for pos, rs in by_pos.items()}
@@ -267,7 +272,7 @@ def test_multiallelic_rescue(data, tmp_path):
     assert second[400]["FILTER"] == {"MultiAllelic"}
     # the unsplit multi-allelic record of test.vcf stays MultiAllelic with rescue on
     result = run_smurf(data, tmp_path, config=config)
-    assert filters_by_pos(tmp_path / "test.SMuRF.vcf")[("1", 600)] == {"MultiAllelic"}
+    assert filters_by_pos(tmp_path / "test.SMuRF.vcf.gz")[("1", 600)] == {"MultiAllelic"}
     # rescued alleles reach the per-sample VCF of their carrier
     _, _, cell1 = vcfcompare.read_vcf(str(tmp_path / "fixes_Cell1.SMuRF.filtered.vcf"))
     assert {("3", 100), ("3", 300)} <= {r["site"][:2] for r in cell1}
@@ -282,7 +287,7 @@ def test_id_rule_without_known_variant_keys(data, tmp_path):
     path.write_text(text)
     result = run_smurf(data, tmp_path, config=path)
     assert result.returncode == 0, result.stderr
-    assert filters_by_pos(tmp_path / "test.SMuRF.vcf")[("1", 2100)] == {"PASS"}       # ID rs123
+    assert filters_by_pos(tmp_path / "test.SMuRF.vcf.gz")[("1", 2100)] == {"PASS"}       # ID rs123
 
 
 def test_id_rule_explicitly_on(data, tmp_path):
@@ -291,4 +296,15 @@ def test_id_rule_explicitly_on(data, tmp_path):
         "known_variant_flag_ids = dbNSFP_ExAC_AF dbNSFP_1000Gp3_AF GoNLv5AF", "known_variant_flag_ids ="))
     result = run_smurf(data, tmp_path, config=path)
     assert result.returncode == 0, result.stderr
-    assert filters_by_pos(tmp_path / "test.SMuRF.vcf")[("1", 2100)] == {"KnownVariant"}  # v3 behaviour, key empty
+    assert filters_by_pos(tmp_path / "test.SMuRF.vcf.gz")[("1", 2100)] == {"KnownVariant"}  # v3 behaviour, key empty
+
+
+def test_compressed_output(data, tmp_path):
+    result = run_smurf(data, tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert (tmp_path / "test.SMuRF.vcf.gz.tbi").exists() and not (tmp_path / "test.SMuRF.vcf").exists()
+    with pysam.VariantFile(str(tmp_path / "test.SMuRF.vcf.gz")) as vcf:
+        everything = [(r.chrom, r.pos) for r in vcf]
+    with pysam.VariantFile(str(tmp_path / "test.SMuRF.vcf.gz")) as vcf:
+        by_contig = [(r.chrom, r.pos) for c in ("1", "2") for r in vcf.fetch(c)]      # through the index
+    assert everything == by_contig and len(everything) == len(make_test_data.RECORDS)

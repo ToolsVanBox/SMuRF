@@ -6,9 +6,12 @@ Re-checks the somatic candidates of a multi-sample VCF in the BAM files of the s
 
     python SMuRF.py -i <input.vcf.gz> -b <sample.bam> [-b ...] -n <control sample> -t <threads> -c <config.ini>
 
-Outputs (in the working directory): <input>.SMuRF.vcf (all records, with filters), <input>.SMuRF.filtered.vcf (PASS
-records), <input>.SMuRF.vafplot.pdf and SMuRF_config.ini (the settings used); with --split_samples also
+Outputs (in the working directory): <input>.SMuRF.vcf.gz + .tbi (all records, with filters), <input>.SMuRF.filtered.vcf
+(PASS records), <input>.SMuRF.vafplot.pdf and SMuRF_config.ini (the settings used); with --split_samples also
 <input>_<sample>.SMuRF.filtered.vcf per non-control sample.
+
+v4.1.0: compressed all-records VCF; only contigs with records are processed and each gets only its own blacklist
+positions; timing per run on stderr. Same records as v4.0.1.
 
 v4.0.0: VCF handling with pysam (PyVCF 0.6.8 is unmaintained and does not install on current Python). The filter
 logic is the same as v3.0.3 (tests/test_equivalence.py); known v3 issues are kept on purpose and marked "v3:" -
@@ -24,13 +27,17 @@ import os
 import re
 import shutil
 import sys
+import time
 import warnings
 
 import pysam
 
-__version__ = 'v4.0.1'
+__version__ = 'v4.1.0'
 
 TMP_DIR = 'SMuRF_tmp'
+
+# the empty block that ends every BGZF file (SAM specification)
+BGZF_EOF = bytes.fromhex('1f8b08040000000000ff0600424302001b0003000000000000000000')
 
 # INFO fields that some annotation tools declared as Integer although the values can be strings (e.g. "2|2").
 # v3 retyped them to String; htslib would otherwise silently read "2|2" as 2.
@@ -636,8 +643,26 @@ def set_filters(record, filters):
         record.filter.add(f)
 
 
+def tmp_path(contig, suffix):
+    return os.path.join(TMP_DIR, '{}.{}'.format(contig, suffix))
+
+
+def compress_records(contig):
+    """The records (no header) of a contig's VCF as BGZF, so the parts can be joined without recompressing."""
+    with open(tmp_path(contig, 'SMuRF.vcf'), 'rb') as fin, pysam.BGZFile(tmp_path(contig, 'records.gz'), 'wb') as out:
+        for line in fin:
+            if not line.startswith(b'#'):
+                out.write(line)
+    os.remove(tmp_path(contig, 'SMuRF.vcf'))
+
+
 def parse_contig(task):
-    """Worker: filter one contig into SMuRF_tmp/<contig>.SMuRF.vcf. Returns (contig, {sample: [VAF, ...]})."""
+    """
+    Worker: filter one contig into SMuRF_tmp/<contig>.SMuRF.vcf and its records, BGZF-compressed, into
+    <contig>.records.gz. Returns (contig, {sample: [VAF, ...]}, timing).
+    """
+    started = time.time()
+    stats = {'records': 0, 'bam_checked': 0, 'bam_seconds': 0.0}
     contig, vcf_path, cfg_values, cfg_filters, cmdline, normals, bam_list, blacklist = task
     s = cfg_values
     contig_vaf = collections.defaultdict(list)
@@ -647,12 +672,16 @@ def parse_contig(task):
     bams = [(pysam.AlignmentFile(path, 'rb'), name) for path, name in bam_list]   # once per contig, not per record
     try:
         for record in vcf.fetch(contig):
+            stats['records'] += 1
             filters = [f for f in record.filter.keys() if f != 'PASS']
             if not filters:
                 filters = site_filters(record, vcf.header, s, blacklist)
                 ma = s['ma_rescue'] and is_split_multiallelic(record)
                 if not filters and sample_quality_control(record, filters, s, normals, ma):
+                    before = time.time()
                     record_vaf = calculate_vaf(record, filters, s, normals, bams, ma)
+                    stats['bam_checked'] += 1
+                    stats['bam_seconds'] += time.time() - before
                     if ma and not filters:
                         # S9 rule R1: rescued only with a clonal carrier that passed every per-allele check
                         clonal = set(record.info.get('CLONAL_SAMPLE_NAMES', ()))
@@ -671,7 +700,9 @@ def parse_contig(task):
             bam.close()
         out.close()
         vcf.close()
-    return contig, dict(contig_vaf)
+    compress_records(contig)
+    stats['seconds'] = time.time() - started
+    return contig, dict(contig_vaf), stats
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -750,23 +781,24 @@ def create_vaf_plot(vaf_dict, s, vcf_name):
 # ---------------------------------------------------------------------------------------------------------------
 # Output
 # ---------------------------------------------------------------------------------------------------------------
-def merge_tmp_vcfs(contigs, vcf_name):
-    """Concatenate the per-contig VCFs in header contig order."""
-    out_path = vcf_name + '.SMuRF.vcf'
-    header_written = False
-    with open(out_path, 'w') as out:
-        for contig in contigs:
-            path = os.path.join(TMP_DIR, '{}.SMuRF.vcf'.format(contig))
-            if not os.path.exists(path):
-                continue
-            with open(path) as fh:
-                for line in fh:
-                    if line.startswith('#'):
-                        if not header_written:
-                            out.write(line)
-                    else:
-                        out.write(line)
-            header_written = True
+def merge_tmp_vcfs(contigs, vcf_name, header):
+    """
+    <vcf_name>.SMuRF.vcf.gz + .tbi: the header, then the per-contig records in header contig order. BGZF files can be
+    concatenated; the empty end-of-file block of every part but the last is left out.
+    """
+    out_path = vcf_name + '.SMuRF.vcf.gz'
+    header_path = os.path.join(TMP_DIR, 'header.gz')
+    with pysam.BGZFile(header_path, 'wb') as fh:
+        fh.write(header.encode('utf-8'))
+    parts = [header_path] + [tmp_path(contig, 'records.gz') for contig in contigs]
+    with open(out_path, 'wb') as out:
+        for part in parts:
+            with open(part, 'rb') as fh:
+                shutil.copyfileobj(fh, out, 1 << 24)
+            out.seek(-len(BGZF_EOF), os.SEEK_END)
+            out.truncate()
+        out.write(BGZF_EOF)
+    pysam.tabix_index(out_path, preset='vcf', force=True)
     return out_path
 
 
@@ -826,28 +858,49 @@ def main(argv=None):
     blacklist = create_blacklist(args.blacklist or s['blacklist'])
     bam_list = [(bam, get_sample_name(bam)) for bam in args.bam]
     cmdline = get_command_line(args)
+    # only the contigs with records (a hg38 header has thousands), in header order
+    with pysam.TabixFile(vcf_path) as index:
+        with_records = set(index.contigs)
     with pysam.VariantFile(vcf_path) as vcf:
-        contigs = [(name, contig.length or 0) for name, contig in vcf.header.contigs.items()]
+        contigs = [(name, contig.length or 0) for name, contig in vcf.header.contigs.items() if name in with_records]
     by_size = [name for name, _ in sorted(contigs, key=lambda c: c[1], reverse=True)]
 
     cfg_filters = {'SMuRF': {k: s[k] for k in ('mq', 'qual_min', 'coverage', 'min_alt_reads', 'known_variant_desc',
                                                'ma_rescue', 'ma_min_alt_reads', 'ma_max_other_reads')}}
-    tasks = [(contig, vcf_path, s, cfg_filters, cmdline, args.normal, bam_list, blacklist) for contig in by_size]
+    # each task gets only its own contig's blacklist positions
+    tasks = [(contig, vcf_path, s, cfg_filters, cmdline, args.normal, bam_list,
+              {key: blacklist[key] for key in [normalise_chrom(contig)] if key in blacklist}) for contig in by_size]
     vaf_dict = collections.defaultdict(list)
     # A failing worker raises here and stops the run (v3 could hang or silently miss a contig)
     with mp.Pool(processes=max(1, int(args.threads))) as pool:
-        for contig, contig_vaf in pool.imap_unordered(parse_contig, tasks):
+        started = time.time()
+        totals = collections.Counter()
+        for contig, contig_vaf, stats in pool.imap_unordered(parse_contig, tasks):
+            totals.update(stats)
+            print('SMuRF timing: contig {} records {} bam_checked {} seconds {:.0f} bam_seconds {:.0f}'.format(
+                contig, stats['records'], stats['bam_checked'], stats['seconds'], stats['bam_seconds']),
+                file=sys.stderr)
             for sample, vafs in contig_vaf.items():
                 vaf_dict[sample].extend(vafs)
 
+    print('SMuRF timing: all contigs records {} bam_checked {} worker_seconds {:.0f} bam_seconds {:.0f} '
+          'wall_seconds {:.0f}'.format(totals['records'], totals['bam_checked'], totals['seconds'],
+                                       totals['bam_seconds'], time.time() - started), file=sys.stderr)
+
+    started = time.time()
     create_vaf_plot(vaf_dict, s, vcf_name)
-    all_vcf = merge_tmp_vcfs([name for name, _ in contigs], vcf_name)
+    with pysam.VariantFile(vcf_path) as vcf:
+        add_header_lines(vcf.header, cfg_filters, cmdline)
+        header = str(vcf.header)
+    all_vcf = merge_tmp_vcfs([name for name, _ in contigs], vcf_name, header)
     write_filtered(all_vcf, vcf_name)
     if args.split_samples:
         with pysam.VariantFile(all_vcf) as vcf:
             samples = [name for name in vcf.header.samples if name not in args.normal]
         write_sample_vcfs(vcf_name + '.SMuRF.filtered.vcf', vcf_name, samples)
     shutil.rmtree(TMP_DIR)
+    print('SMuRF timing: plot, merge and per-sample files {:.0f} seconds'.format(time.time() - started),
+          file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -52,6 +52,16 @@ Convert your vcf file to requested character encoding
 > iconv -f iso-8859-1 -t utf8 [FILE] > [OUTPUT]
 ```
 
+## v4.1.0
+
+**Output change:** the all-records VCF is now `<input>.SMuRF.vcf.gz` with `.tbi` (was an uncompressed `.SMuRF.vcf`).
+The filtered and per-sample VCFs are unchanged. **Records are the same as v4.0.1.**
+
+**Speed:** only contigs with records are processed, and each gets only its own blacklist positions. Timing per contig
+is printed on stderr (`SMuRF timing:`).
+
+On the HPC without Docker: `singularity build --fakeroot <name>.img smurf.def` (runs the tests during the build).
+
 ## v4 (branch `pysam-port`)
 
 VCF handling with pysam (Python 3.13); the filter logic equals v3 (tests in `tests/`, see `tests/README.md`).

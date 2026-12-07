@@ -1,0 +1,25 @@
+# Singularity / Apptainer build of the SMuRF image, the same steps as the Dockerfile (keep the two in step).
+# From the repository root:  singularity build --fakeroot <name>.img smurf.def
+# The build runs the tests and stops if one fails.
+Bootstrap: docker
+From: python:3.13-slim
+
+%files
+    requirements.txt  /smurf/requirements.txt
+    SMuRF.py          /smurf/SMuRF.py
+    config.ini        /smurf/config.ini
+    README.md         /smurf/README.md
+    LICENSE           /smurf/LICENSE
+    tests             /smurf/tests
+
+%post
+    # procps: 'ps' is needed by Nextflow for task metrics
+    apt-get update && apt-get install -y --no-install-recommends procps && rm -rf /var/lib/apt/lists/*
+    pip install --no-cache-dir -r /smurf/requirements.txt
+    pip install --no-cache-dir pytest
+    cd /smurf && PYTHONDONTWRITEBYTECODE=1 python -m pytest -q -p no:cacheprovider tests
+    pip uninstall -y pytest
+    python /smurf/SMuRF.py --version
+
+%environment
+    export MPLCONFIGDIR=/tmp/smurf_mpl
