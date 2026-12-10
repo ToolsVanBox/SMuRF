@@ -10,7 +10,9 @@ import math
 import re
 
 DEF = re.compile(r'^##(INFO|FORMAT|FILTER)=<ID=([^,>]+)(?:,Number=([^,]+))?(?:,Type=([^,]+))?')
-IGNORED_META = ("##fileformat", "##SMuRFCmd", "##source", "##bcftools", "##contig", "##FILTER=<ID=PASS")
+# ##FORMAT=<ID=CS: added in v5 (where CAD and VAF come from); not in the v3 reference output
+IGNORED_META = ("##fileformat", "##SMuRFCmd", "##SMuRFVersion", "##source", "##bcftools", "##contig", "##FILTER=<ID=PASS",
+                "##FORMAT=<ID=CS,")
 
 
 def _open(path):
@@ -60,7 +62,7 @@ def read_vcf(path):
                 keys = cols[8].split(':')
                 for name, data in zip(samples, cols[9:]):
                     values = data.split(':')
-                    calls[name] = {k: _norm_value(v) for k, v in zip(keys, values) if not _missing(v)}
+                    calls[name] = {k: _norm_value(v) for k, v in zip(keys, values) if not _missing(v) and k != 'CS'}
             records.append({
                 'site': (cols[0], int(cols[1]), cols[3], cols[4]),
                 'ID': None if cols[2] == '.' else cols[2],

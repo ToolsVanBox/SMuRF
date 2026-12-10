@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """
 How would SMuRF's VAF-stage decisions change if the read counts came from GATK's FORMAT/AD instead of the BAMs?
+Two alternatives are compared with the BAM counts (CAD): AD for every sample, and HYBRID = AD for the cells with the
+BAM counts for the normal.
 
     python3 tests/compare_ad_cad.py <name>.SMuRF.vcf[.gz] -c <thresholds.ini of that run> -n <normal> > ad_cad.txt
 
 Takes the records of a finished SMuRF run that reached the BAM check (they hold both AD and CAD) and runs SMuRF's own
-genotype and VAF filters twice: with CAD (must reproduce the run) and with AD. Prints counts only, no positions or
+genotype and VAF filters with CAD (must reproduce the run), AD and HYBRID. Prints counts only, no positions or
 sample names. OverlappingIndelInControl cannot be derived from AD: it is taken from the run in both.
 """
 import argparse
@@ -17,6 +19,14 @@ import pysam
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import SMuRF  # noqa: E402
+
+def alt_bin(counts, names):
+    """Variant reads in the normal(s): '0', '1', '2', '3+', or 'no count'."""
+    found = [counts[n][0] for n in names if n in counts]
+    if not found:
+        return 'no count'
+    return str(sum(found)) if sum(found) < 3 else '3+'
+
 
 DEPTHS = [(0, 5, '<5'), (5, 10, '5-9'), (10, 20, '10-19'), (20, 10 ** 9, '>=20')]
 
@@ -44,6 +54,8 @@ def main():
     totals = collections.Counter()
     transitions = collections.Counter()
     calls = collections.Counter()
+    sites = collections.Counter()
+    normal_reads = collections.Counter()
     with pysam.VariantFile(args.vcf) as vcf:
         s = SMuRF.config_values(SMuRF.read_config(args.config), len(vcf.header.samples))
         missing = [n for n in args.normal if n not in vcf.header.samples]
@@ -65,28 +77,46 @@ def main():
             kind = 'SNV' if len(record.ref) == 1 and len(record.alts[0]) == 1 else 'indel'
             observed = frozenset(record.filter.keys())
             overlap = 'OverlappingIndelInControl' in observed
-            filt_cad, called_cad = replay(record, s, args.normal, cad, overlap)
-            filt_ad, called_ad = replay(record, s, args.normal, ad, overlap)
+            hybrid = {name: value for name, value in ad.items() if name not in args.normal}
+            hybrid.update({name: value for name, value in cad.items() if name in args.normal})
+            results = {'CAD': replay(record, s, args.normal, cad, overlap),
+                       'AD': replay(record, s, args.normal, ad, overlap),
+                       'HYBRID': replay(record, s, args.normal, hybrid, overlap)}
+            filt_cad, called_cad = results['CAD']
             totals[kind, 'records'] += 1
             totals[kind, 'replay differs from the run'] += filt_cad != observed
-            transitions[kind, ';'.join(sorted(filt_cad)), ';'.join(sorted(filt_ad))] += 1
-            for name in called_cad | called_ad:
-                depth = sum(cad.get(name, (0, 0)))
-                band = next(label for low, high, label in DEPTHS if low <= depth < high)
-                which = 'both' if name in called_cad and name in called_ad else \
-                    'CAD only' if name in called_cad else 'AD only'
-                calls[kind, band, which] += 1
+            normal_reads[kind, alt_bin(cad, args.normal), alt_bin(ad, args.normal)] += 1
+            for method, (filt, called) in results.items():
+                sites[kind, method] += filt == {'PASS'}
+                if method == 'CAD':
+                    continue
+                transitions[method, kind, ';'.join(sorted(filt_cad)), ';'.join(sorted(filt))] += 1
+                for name in called_cad | called:
+                    depth = sum(cad.get(name, (0, 0)))
+                    band = next(label for low, high, label in DEPTHS if low <= depth < high)
+                    which = 'both' if name in called_cad and name in called else \
+                        'CAD only' if name in called_cad else 'other only'
+                    calls[method, kind, band, which] += 1
 
     print('## Records that reached the BAM check')
     for (kind, what), n in sorted(totals.items()):
         print(kind, what, n, sep='\t')
-    print('\n## Site FILTER: kind, with CAD, with AD, records')
-    for (kind, a, b), n in sorted(transitions.items(), key=lambda x: (x[0][0], -x[1])):
-        print(kind, a, b, n, sep='\t')
-    print('\n## Calls per cell (cell x site), by the cell\'s BAM depth: kind, depth, both, CAD only, AD only')
-    for kind in ('SNV', 'indel'):
-        for _, _, band in DEPTHS:
-            print(kind, band, *(calls[kind, band, w] for w in ('both', 'CAD only', 'AD only')), sep='\t')
+    print('\n## Sites passing: kind, method, records')
+    for (kind, method), n in sorted(sites.items()):
+        print(kind, method, n, sep='\t')
+    print('\n## Variant reads in the normal: kind, in the BAM (CAD), in AD, records')
+    for (kind, in_cad, in_ad), n in sorted(normal_reads.items()):
+        print(kind, in_cad, in_ad, n, sep='\t')
+    for method in ('AD', 'HYBRID'):
+        print('\n## {}: site FILTER: kind, with CAD, with {}, records'.format(method, method))
+        for (m, kind, a, b), n in sorted(transitions.items(), key=lambda x: (x[0][1], -x[1])):
+            if m == method:
+                print(kind, a, b, n, sep='\t')
+        print('\n## {}: calls per cell (cell x site) by the cell\'s BAM depth: kind, depth, both, CAD only, {} only'
+              .format(method, method))
+        for kind in ('SNV', 'indel'):
+            for _, _, band in DEPTHS:
+                print(kind, band, *(calls[method, kind, band, w] for w in ('both', 'CAD only', 'other only')), sep='\t')
 
 
 if __name__ == '__main__':

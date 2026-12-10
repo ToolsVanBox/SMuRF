@@ -12,11 +12,14 @@ SMuRF tests on synthetic data (tests/make_test_data.py). Run from the repository
 - test_multiallelic_*: split multi-allelic records, rescue rule R1 (S9).
 - test_compressed_output: the all-records VCF is BGZF with a tabix index.
 - test_count_fragments / test_first_base: one DNA molecule counts once; a site at a read's first base is counted.
+- test_ad_*: cells counted from FORMAT/AD (cell_counts_snv / cell_counts_indel = AD), the controls always in the BAM;
+  SNV cells with exactly min_alt_reads variant reads are counted in the BAM, indel cells are not carriers then.
 - test_config_environment: environment variables differing only in case do not crash SMuRF, and the environment is
   not copied into SMuRF_config.ini.
 """
 import gzip
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -161,7 +164,10 @@ def test_split_samples(data, tmp_path):
 def config_with(data, tmp_path, extra):
     """Copy of the test config with extra [SMuRF] lines."""
     path = tmp_path / "config_extra.ini"
-    path.write_text((data / "config.ini").read_text().replace("qual = 100\n", "qual = 100\n" + extra))
+    keys = {line.split("=")[0].strip() for line in extra.splitlines() if "=" in line}
+    kept = [line for line in (data / "config.ini").read_text().splitlines(True)
+            if line.split("=")[0].strip() not in keys]            # the test config's own value gives way
+    path.write_text("".join(kept).replace("qual = 100\n", "qual = 100\n" + extra))
     return path
 
 
@@ -347,3 +353,108 @@ def test_count_fragments_run(data, tmp_path):
     assert result.returncode == 0, result.stderr
     diffs = vcfcompare.compare(os.path.join(HERE, "expected", "test.SMuRF.vcf"), str(tmp_path / "test.SMuRF.vcf.gz"))
     assert not diffs, "\n".join(diffs)
+
+
+AD_CONFIG = "min_alt_reads = 2\ncount_fragments = True\ncell_counts_snv = AD\ncell_counts_indel = AD\n"
+
+
+def tweaked_vcf(data, tmp_path, changes):
+    """test.vcf.gz with FORMAT/AD replaced: changes = {(contig, pos, sample): "ref,alt"}. The BAMs stay as they are."""
+    columns = ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT"] + make_test_data.SAMPLES
+    rows = []
+    with gzip.open(data / "test.vcf.gz", "rt") as fh:
+        for line in fh:
+            if line.startswith("#"):
+                rows.append(line.rstrip("\n"))
+                continue
+            cols = line.rstrip("\n").split("\t")
+            for (contig, pos, sample), ad in changes.items():
+                if cols[0] == contig and cols[1] == str(pos):
+                    i = columns.index(sample)
+                    call = cols[i].split(":")
+                    call[1] = ad
+                    cols[i] = ":".join(call)
+            rows.append("\t".join(cols))
+    plain = tmp_path / "tweaked.vcf"
+    plain.write_text("\n".join(rows) + "\n")
+    pysam.tabix_index(str(plain), preset="vcf", force=True)
+    return "tweaked.vcf.gz"
+
+
+def cell_call(path, site, sample):
+    with pysam.VariantFile(str(path)) as vcf:
+        for r in vcf:
+            if (r.chrom, str(r.pos)) == site:
+                return r.filter.keys(), dict(r.samples[sample])
+    raise KeyError(site)
+
+
+def run_tweaked(data, tmp_path, changes, extra=AD_CONFIG):
+    """Run SMuRF on the tweaked VCF in tmp_path; returns (result, output path)."""
+    vcf = tweaked_vcf(data, tmp_path, changes)
+    result = run_smurf(data, tmp_path, vcf=str(tmp_path / vcf), config=config_with(data, tmp_path, extra))
+    assert result.returncode == 0, result.stderr
+    return result, tmp_path / "tweaked.SMuRF.vcf.gz"
+
+
+def test_ad_cells_follow_ad(data, tmp_path):
+    # BAM: Cell1 has 10 variant reads at 1:100. AD says none.
+    _, out = run_tweaked(data, tmp_path, {("1", 100, "Cell1"): "10,0"})
+    assert cell_call(out, ("1", "100"), "Cell1")[1]["CAD"] == (10, 0)
+    assert filters_by_pos(out)[("1", 100)] == {"NoClonalSample"}
+    bam = tmp_path / "bam"
+    bam.mkdir()
+    _, out_bam = run_tweaked(data, bam, {("1", 100, "Cell1"): "10,0"},
+                             extra="min_alt_reads = 2\ncell_counts_snv = BAM\n")
+    assert filters_by_pos(out_bam)[("1", 100)] == {"PASS"}                   # BAM counts, AD ignored
+    assert cell_call(out_bam, ("1", "100"), "Cell1")[1]["CS"] == ("BAM",)
+    assert cell_call(out, ("1", "100"), "Cell1")[1]["CS"] == ("AD",)
+
+
+def test_ad_exactly_min_alt_reads_snv_is_counted_in_bam(data, tmp_path):
+    result, out = run_tweaked(data, tmp_path, {("1", 100, "Cell1"): "9,2"})   # BAM: 10 and 10
+    assert cell_call(out, ("1", "100"), "Cell1")[1]["CAD"] == (10, 10)
+    lookups = int(re.search(r"cell_bam_lookups (\d+)", result.stderr).group(1))
+    sure = tmp_path / "sure"
+    sure.mkdir()
+    result, out = run_tweaked(data, sure, {("1", 100, "Cell1"): "7,3"})       # 3 reads: two fragments for sure
+    assert int(re.search(r"cell_bam_lookups (\d+)", result.stderr).group(1)) == lookups - 1   # this cell no longer
+    assert cell_call(out, ("1", "100"), "Cell1")[1]["CAD"] == (7, 3)          # AD, no BAM lookup
+
+
+def test_ad_indel_with_exactly_min_alt_reads_is_no_carrier(data, tmp_path):
+    _, out = run_tweaked(data, tmp_path, {("1", 1600, "Cell1"): "18,2"})
+    filters, call = cell_call(out, ("1", "1600"), "Cell1")
+    assert call["FT"] == ("LowAltReads",) and call["CAD"] == (18, 2)
+    sure = tmp_path / "sure"
+    sure.mkdir()
+    _, out = run_tweaked(data, sure, {("1", 1600, "Cell1"): "17,3"})
+    filters, call = cell_call(out, ("1", "1600"), "Cell1")
+    assert filters == ["PASS"] and call["FT"] == ("PASS",)
+
+
+def test_ad_normal_is_counted_in_the_bam(data, tmp_path):
+    # the normal's AD shows no variant read at 1:1200, its BAM has 3
+    _, out = run_tweaked(data, tmp_path, {("1", 1200, "NORMAL"): "30,0"})
+    assert filters_by_pos(out)[("1", 1200)] == {"ControlSubclonal"}
+
+
+def test_ad_setting_is_checked_and_recorded(data, tmp_path):
+    result = run_smurf(data, tmp_path, config=config_with(data, tmp_path, "cell_counts_snv = FASTQ\n"))
+    assert result.returncode != 0
+    ok = tmp_path / "ok"
+    ok.mkdir()
+    result = run_smurf(data, ok, config=config_with(data, ok, "cell_counts_indel = ad\n"))
+    assert result.returncode == 0, result.stderr
+    assert "##SMuRFCellCounts=SNV:BAM,indel:AD" in gzip.open(ok / "test.SMuRF.vcf.gz", "rt").read()
+    # traceability: the SMuRF version that wrote the file
+    assert "##SMuRFVersion=v5." in gzip.open(ok / "test.SMuRF.vcf.gz", "rt").read()
+
+
+def test_ad_is_the_default(data, tmp_path):
+    config = tmp_path / "config_nokeys.ini"
+    config.write_text("".join(line for line in (data / "config.ini").read_text().splitlines(True)
+                              if not line.startswith("cell_counts")))
+    result = run_smurf(data, tmp_path, config=config)
+    assert result.returncode == 0, result.stderr
+    assert "##SMuRFCellCounts=SNV:AD,indel:AD" in gzip.open(tmp_path / "test.SMuRF.vcf.gz", "rt").read()

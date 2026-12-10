@@ -13,6 +13,9 @@ Outputs (in the working directory): <input>.SMuRF.vcf.gz + .tbi (all records, wi
 v4.1.0: compressed all-records VCF; only contigs with records are processed and each gets only its own blacklist
 positions; timing per run on stderr. Same records as v4.0.1.
 v4.2.0: count_fragments option; a read with the site at its first base is used (records can differ).
+v5.0.0: cell_counts_snv / cell_counts_indel (default AD, BAM = as before) take the cells' counts from GATK's
+FORMAT/AD; only the controls, and SNV cells with exactly min_alt_reads variant reads, are read in the BAMs.
+FORMAT/CS records where CAD and VAF come from. Results change.
 
 v4.0.0: VCF handling with pysam (PyVCF 0.6.8 is unmaintained and does not install on current Python). The filter
 logic is the same as v3.0.3 (tests/test_equivalence.py); known v3 issues are kept on purpose and marked "v3:" -
@@ -33,7 +36,10 @@ import warnings
 
 import pysam
 
-__version__ = 'v4.2.0'
+__version__ = 'v5.0.0-rc2'
+
+# Defaults for every setting: the 30x configuration (config_15cov.ini or PTATO's thresholds.ini override it)
+DEFAULT_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config_30cov.ini')
 
 TMP_DIR = 'SMuRF_tmp'
 
@@ -52,6 +58,7 @@ STRING_INFO_FIELDS = {
 NEW_FORMATS = [
     ('VAF', 'Float', 'Variant Allele Frequency calculated from the BAM file'),
     ('CAD', 'Integer', 'Calculated Allelic Depth, used for VAF calculation'),
+    ('CS', 'String', 'Source of CAD and VAF: AD (GATK FORMAT/AD) or BAM (counted by SMuRF)'),
     ('FT', 'String', 'Sample filter'),
 ]
 
@@ -123,7 +130,7 @@ def parse_args(argv=None):
     parser.add_argument('-b', '--bam', action='append', nargs="*", type=str, help='Input bam file', required=True)
     parser.add_argument('-n', '--normal', action='append', type=str, help='Normal sample name')
     parser.add_argument('-t', '--threads', type=int, help='Number of threads', default=8, required=False)
-    parser.add_argument('-c', '--config', default=os.path.dirname(os.path.abspath(__file__)) + "/config.ini", type=str,
+    parser.add_argument('-c', '--config', default=DEFAULT_CONFIG, type=str,
                         help='Give the full path to your own ini file (default: %(default)s)')
     parser.add_argument('--blacklist', type=str,
                         help='Blacklist file(s) (.bed or .vcf, comma separated); overrides `blacklist` in the config, '
@@ -141,10 +148,10 @@ def parse_args(argv=None):
 
 def read_config(path):
     """
-    The package config.ini gives the defaults, a user config overrides them. Values may refer to environment
+    The package config_30cov.ini gives the defaults, a user config overrides them. Values may refer to environment
     variables as %(NAME)s (e.g. PTATO's %(projectDir)s), as in v3.
     """
-    default = os.path.dirname(os.path.abspath(__file__)) + "/config.ini"
+    default = DEFAULT_CONFIG
     if not os.path.exists(path):
         sys.exit("Config file " + path + " does not exists")
     # v3 passed os.environ as is: it crashed when two variables differ only in case (NO_PROXY / no_proxy) or a
@@ -185,6 +192,11 @@ def config_values(cfg, n_samples):
         s['qual_min'] = float(s['qual'])
     s['min_alt_reads'] = int(s.get('min_alt_reads', '0') or 0)
     s['count_fragments'] = as_bool(s.get('count_fragments', 'False'))
+    for kind in ('snv', 'indel'):
+        source = (s.get('cell_counts_' + kind, 'AD') or 'AD').strip().upper()
+        if source not in ('BAM', 'AD'):
+            raise ValueError('cell_counts_{} must be BAM or AD, not {}'.format(kind, source))
+        s['cell_counts_' + kind] = source
     s['ma_rescue'] = as_bool(s.get('multiallelic_rescue', 'False'))
     s['ma_min_alt_reads'] = int(s.get('ma_min_alt_reads', '2') or 0)
     s['ma_max_other_reads'] = int(s.get('ma_max_other_reads', '0') or 0)
@@ -236,8 +248,11 @@ def add_header_lines(header, cfg, cmdline):
     for key, desc in STRING_INFO_FIELDS.items():
         if key not in header.info:
             header.info.add(key, 1, 'String', desc)
+    header.add_meta('SMuRFVersion', __version__)
     header.add_meta('SMuRFCmd', cmdline)
     header.add_meta('SMuRFQualMin', str(cfg['SMuRF']['qual_min']))
+    header.add_meta('SMuRFCellCounts', 'SNV:{},indel:{}'.format(cfg['SMuRF']['cell_counts_snv'],
+                                                              cfg['SMuRF']['cell_counts_indel']))
     header.add_meta('SMuRFCountUnit', 'fragment' if cfg['SMuRF']['count_fragments'] else 'read')
     for key, typ, desc in NEW_FORMATS:
         if key not in header.formats:
@@ -560,12 +575,26 @@ def count_reads(bam, record, s):
     return counts['v'], counts['r'], counts['x'], counts['o']
 
 
-def calculate_vaf(record, filters, s, normals, bams, ma=False):
+def allele_depths(call):
+    """(variant reads, reference reads) from FORMAT/AD of the first alternative allele, or None."""
+    ad = call['AD'] if 'AD' in call else None
+    if not ad or len(ad) < 2 or ad[0] is None or ad[1] is None:
+        return None
+    return ad[1], ad[0]
+
+
+def calculate_vaf(record, filters, s, normals, bams, ma=False, stats=None):
     """
     BAM-based VAF per sample (v3 calculate_vaf). bams: list of (AlignmentFile, read-group sample name).
     Results are applied in VCF column order, so the output does not depend on the order of the BAMs.
     ma (S9): reads with another allele count in the VAF denominator (allele-aware VAF), a carrier needs at least
     max(min_alt_reads, ma_min_alt_reads) variant reads and at most ma_max_other_reads reads of another allele.
+    cell_counts_snv / cell_counts_indel = AD (default from v5): the cells' counts come from GATK's FORMAT/AD, which is made
+    after local reassembly; only the controls are counted in the BAM (their gVCF reference blocks hold no counts for
+    the allele). AD counts reads, and one fragment gives at most two, so with count_fragments and min_alt_reads = m
+    a cell with fewer than m variant reads is no carrier and one with at least 2m - 1 certainly has m fragments.
+    In between: SNVs count that cell in the BAM by fragments; indels do not (matching by length in the BAM is what
+    AD avoids), the cell is no carrier (LowAltReads). Not combined with the multi-allelic rescue (BAM counts).
     """
     record_vaf = {}
     vaf_info = collections.defaultdict(lambda: collections.defaultdict(list))
@@ -575,18 +604,42 @@ def calculate_vaf(record, filters, s, normals, bams, ma=False):
 
     counts = {}
     control_dx = 0
+    is_indel = len(record.ref) > 1 or len(record.alts[0]) > 1
+    use_ad = s['cell_counts_indel' if is_indel else 'cell_counts_snv'] == 'AD' and not ma
+    needed = s['min_alt_reads']
+    unsure = set()                                  # AD cells that need more than AD to say if they are carriers
+    source = {}                                     # where each sample's counts come from
     for bam, sample_name in bams:
+        if use_ad and sample_name not in normals and sample_name in record.samples:
+            depths = allele_depths(record.samples[sample_name])
+            if depths is None:
+                continue
+            bam_counted = False
+            if s['count_fragments'] and needed > 1 and needed <= depths[0] < 2 * needed - 1:
+                if is_indel:
+                    unsure.add(sample_name)
+                else:
+                    if stats is not None:
+                        stats['cell_bam_lookups'] += 1
+                    depths = count_reads(bam, record, s)[:2]
+                    bam_counted = True
+            if depths[0] + depths[1] > 0:
+                counts[sample_name] = (depths[0], depths[1], 0)
+                source[sample_name] = 'BAM' if bam_counted else 'AD'
+            continue
         dv, dr, dx, do = count_reads(bam, record, s)
         if sample_name in normals:
             control_dx += dx        # reads with another indel at the position, in the control BAM(s) only
         other = (dx + do) if ma else 0
         if dv + dr + other > 0:
             counts[sample_name] = (dv, dr, other)
+            source[sample_name] = 'BAM'
     min_alt = max(s['min_alt_reads'], s['ma_min_alt_reads']) if ma else s['min_alt_reads']
 
     for name, call in record.samples.items():
         call['VAF'] = None
         call['CAD'] = None
+        call['CS'] = None
         if name not in counts:
             continue
         dv, dr, other = counts[name]
@@ -599,7 +652,7 @@ def calculate_vaf(record, filters, s, normals, bams, ma=False):
         if float(depth) < int(s['coverage']):
             ft = 'LowCov'
             qc[sample][name] = 'LowCov'
-        elif sample and 0 < dv < min_alt:
+        elif sample and (0 < dv < min_alt or name in unsure):
             ft = 'LowAltReads'                # S10: too few variant reads to count the cell as a carrier
             qc[sample][name] = 'LowAltReads'
         elif ma and sample and dv > 0 and other > s['ma_max_other_reads']:
@@ -609,6 +662,7 @@ def calculate_vaf(record, filters, s, normals, bams, ma=False):
             qc[sample][name] = ft
         call['VAF'] = vaf
         call['CAD'] = (dr, dv)
+        call['CS'] = source[name]
         call['FT'] = ft
         if vaf <= absent:
             vaf_info[sample]['ABSENT'].append(name)
@@ -672,7 +726,7 @@ def parse_contig(task):
     <contig>.records.gz. Returns (contig, {sample: [VAF, ...]}, timing).
     """
     started = time.time()
-    stats = {'records': 0, 'bam_checked': 0, 'bam_seconds': 0.0}
+    stats = {'records': 0, 'bam_checked': 0, 'bam_seconds': 0.0, 'cell_bam_lookups': 0}
     contig, vcf_path, cfg_values, cfg_filters, cmdline, normals, bam_list, blacklist = task
     s = cfg_values
     contig_vaf = collections.defaultdict(list)
@@ -689,7 +743,7 @@ def parse_contig(task):
                 ma = s['ma_rescue'] and is_split_multiallelic(record)
                 if not filters and sample_quality_control(record, filters, s, normals, ma):
                     before = time.time()
-                    record_vaf = calculate_vaf(record, filters, s, normals, bams, ma)
+                    record_vaf = calculate_vaf(record, filters, s, normals, bams, ma, stats)
                     stats['bam_checked'] += 1
                     stats['bam_seconds'] += time.time() - before
                     if ma and not filters:
@@ -877,7 +931,7 @@ def main(argv=None):
 
     cfg_filters = {'SMuRF': {k: s[k] for k in ('mq', 'qual_min', 'coverage', 'min_alt_reads', 'known_variant_desc',
                                                'ma_rescue', 'ma_min_alt_reads', 'ma_max_other_reads',
-                                               'count_fragments')}}
+                                               'count_fragments', 'cell_counts_snv', 'cell_counts_indel')}}
     # each task gets only its own contig's blacklist positions
     tasks = [(contig, vcf_path, s, cfg_filters, cmdline, args.normal, bam_list,
               {key: blacklist[key] for key in [normalise_chrom(contig)] if key in blacklist}) for contig in by_size]
@@ -895,8 +949,10 @@ def main(argv=None):
                 vaf_dict[sample].extend(vafs)
 
     print('SMuRF timing: all contigs records {} bam_checked {} worker_seconds {:.0f} bam_seconds {:.0f} '
-          'wall_seconds {:.0f}'.format(totals['records'], totals['bam_checked'], totals['seconds'],
-                                       totals['bam_seconds'], time.time() - started), file=sys.stderr)
+          'wall_seconds {:.0f} cell_bam_lookups {}'.format(totals['records'], totals['bam_checked'],
+                                                       totals['seconds'], totals['bam_seconds'],
+                                                       time.time() - started, totals['cell_bam_lookups']),
+          file=sys.stderr)
 
     started = time.time()
     create_vaf_plot(vaf_dict, s, vcf_name)

@@ -17,12 +17,12 @@ import configparser
 parser = argparse.ArgumentParser()
 parser = argparse.ArgumentParser(description='Put here a description.')
 parser.add_argument('-i', '--input', type=str, help='Input indexed vcf.gz file', required=True)
-parser.add_argument('-c','--config', default=os.path.dirname(os.path.abspath(__file__))+"/../config.ini",type=str,help='Give the full path to your own ini file (default: %(default)s)')
+parser.add_argument('-c','--config', default=os.path.dirname(os.path.abspath(__file__))+"/../config_30cov.ini",type=str,help='Give the full path to your own ini file (default: %(default)s)')
 args = parser.parse_args()
 
 cfg = configparser.ConfigParser()
-if not args.config == os.path.dirname(os.path.abspath(__file__))+"/../config.ini":
-    cfg.read([os.path.dirname(os.path.abspath(__file__))+"/../config.ini", args.config])
+if not args.config == os.path.dirname(os.path.abspath(__file__))+"/../config_30cov.ini":
+    cfg.read([os.path.dirname(os.path.abspath(__file__))+"/../config_30cov.ini", args.config])
 else:
     cfg.read(args.config)
 

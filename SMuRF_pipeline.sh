@@ -28,7 +28,7 @@ POSITIONAL=()
 
 SOURCE=${BASH_SOURCE[0]}
 SOURCE_DIR=$(dirname $SOURCE)
-CONFIG=$SOURCE_DIR/config.ini
+CONFIG=$SOURCE_DIR/config_30cov.ini
 VENV=$SOURCE_DIR/venv_3.6/bin/activate
 OUTDIR=./
 QUEUE=slurm
