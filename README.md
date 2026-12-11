@@ -40,6 +40,11 @@ Run SMuRF
 
 ```
 
+## Example job and helper scripts
+`scripts/qsub_example_script.sh` is an example SGE job for v5; `scripts/split_mutation_type.sh` splits a VCF into SNVs
+and indels. The v3-era wrapper (`SMuRF_pipeline.sh`) and helper scripts (driver filter, VAF plot, merging, re-annotation,
+VCFs for trees) are in `legacy/`: they need PyVCF and v3 output and do **not** work with v5 (`legacy/README.md`).
+
 ## Known issues
 
 ### UnicodedDecodeError
@@ -88,8 +93,12 @@ with fewer than m variant reads in AD is not a carrier, one with at least 2m - 1
 new `FORMAT/CS` says which (`AD` or `BAM`) per sample. The header records the settings (`##SMuRFCellCounts`).
 Cell genotype filters (GQ; the indel GQ is separate: `indel_gq_*`) are unchanged.
 
+**Workers:** a worker process that dies (killed when out of memory, a crash) stops the run with an error instead of
+a hang; the exit status is 137 when it was killed with SIGKILL, so a scheduler (Nextflow) can retry with more memory.
+
 Effects to expect: a cell GATK called 0/0 with variant reads in the BAM is no longer rescued by VAF; a cell without
-an AD value is not counted. On one batch (5 December run, per-read counting) AD for the cells and BAM for the
+an AD value is not counted; a VCF whose header has no `FORMAT/AD` stops at the start (set `cell_counts_* = BAM` for
+callers without AD). On one batch (5 December run, per-read counting) AD for the cells and BAM for the
 control changed SNV sites by +1% and indel sites by +26%.
 
 ## v4.2.0

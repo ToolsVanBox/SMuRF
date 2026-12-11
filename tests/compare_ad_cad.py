@@ -58,6 +58,9 @@ def main():
     normal_reads = collections.Counter()
     with pysam.VariantFile(args.vcf) as vcf:
         s = SMuRF.config_values(SMuRF.read_config(args.config), len(vcf.header.samples))
+        # the replay injects the counts through count_reads: only BAM counting calls it for the cells (with AD, the
+        # v5 default, calculate_vaf reads FORMAT/AD and every method would replay AD)
+        s['cell_counts_snv'] = s['cell_counts_indel'] = 'BAM'
         missing = [n for n in args.normal if n not in vcf.header.samples]
         if missing:
             sys.exit('Normal sample not in the VCF')

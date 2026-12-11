@@ -16,6 +16,9 @@ v4.2.0: count_fragments option; a read with the site at its first base is used (
 v5.0.0: cell_counts_snv / cell_counts_indel (default AD, BAM = as before) take the cells' counts from GATK's
 FORMAT/AD; only the controls, and SNV cells with exactly min_alt_reads variant reads, are read in the BAMs.
 FORMAT/CS records where CAD and VAF come from. Results change.
+  A worker that dies (killed, e.g. out of memory, or a crash) stops the run with an error instead of a hang; exit 137
+  if it was killed (SIGKILL), so a scheduler can retry with more memory. With AD counting, a VCF whose header has no
+  FORMAT/AD stops at the start (every cell call would be lost).
 
 v4.0.0: VCF handling with pysam (PyVCF 0.6.8 is unmaintained and does not install on current Python). The filter
 logic is the same as v3.0.3 (tests/test_equivalence.py); known v3 issues are kept on purpose and marked "v3:" -
@@ -728,6 +731,8 @@ def parse_contig(task):
     started = time.time()
     stats = {'records': 0, 'bam_checked': 0, 'bam_seconds': 0.0, 'cell_bam_lookups': 0}
     contig, vcf_path, cfg_values, cfg_filters, cmdline, normals, bam_list, blacklist = task
+    if os.environ.get('SMURF_TEST_KILL_CONTIG') == contig:         # tests only: a worker killed as by the OOM killer
+        os.kill(os.getpid(), 9)
     s = cfg_values
     contig_vaf = collections.defaultdict(list)
     vcf = pysam.VariantFile(vcf_path)
@@ -908,6 +913,30 @@ def write_sample_vcfs(filtered_vcf, vcf_name, samples):
         out.close()
 
 
+def run_tasks(pool, tasks, poll=2.0):
+    """parse_contig over the tasks with an mp.Pool, results as they finish. mp.Pool replaces a worker that dies (killed
+    when out of memory, a segfault) and waits for its result forever; so the workers are watched while waiting: if one
+    dies, the run stops - exit 137 if it was killed with SIGKILL (the out-of-memory killer; lets a scheduler retry with
+    more memory), 1 otherwise. An exception inside a worker is raised here as before."""
+    workers = {}
+    results = pool.imap_unordered(parse_contig, tasks)
+    for _ in range(len(tasks)):
+        while True:
+            for process in list(pool._pool):        # the pool's worker processes (replacements included)
+                workers.setdefault(process.pid, process)
+            try:
+                item = results.next(timeout=poll)
+                break
+            except mp.TimeoutError:
+                died = sorted({p.exitcode for p in workers.values() if p.exitcode not in (None, 0)})
+                if died:
+                    killed = -9 in died
+                    print('SMuRF: a worker process died{} (exit codes {}); stopping'.format(
+                        ' (killed with SIGKILL, usually out of memory)' if killed else '', died), file=sys.stderr)
+                    sys.exit(137 if killed else 1)
+        yield item
+
+
 def main(argv=None):
     args = parse_args(argv)
     cfg = read_config(args.config)
@@ -918,7 +947,13 @@ def main(argv=None):
     vcf_path = prepare_input(args.input)
     with pysam.VariantFile(vcf_path) as vcf:
         n_samples = len(vcf.header.samples)
+        has_ad = 'AD' in vcf.header.formats
     s = config_values(cfg, n_samples)
+    ad_kinds = [kind for kind in ('snv', 'indel') if s['cell_counts_' + kind] == 'AD']
+    if ad_kinds and not has_ad:
+        sys.exit('SMuRF: cell_counts_{} = AD, but the VCF header declares no FORMAT/AD: no cell could be counted. '
+                 'Set cell_counts_snv / cell_counts_indel = BAM in the config to count the reads in the BAMs.'
+                 .format(' / cell_counts_'.join(ad_kinds)))
     blacklist = create_blacklist(args.blacklist or s['blacklist'])
     bam_list = [(bam, get_sample_name(bam)) for bam in args.bam]
     cmdline = get_command_line(args)
@@ -936,11 +971,12 @@ def main(argv=None):
     tasks = [(contig, vcf_path, s, cfg_filters, cmdline, args.normal, bam_list,
               {key: blacklist[key] for key in [normalise_chrom(contig)] if key in blacklist}) for contig in by_size]
     vaf_dict = collections.defaultdict(list)
-    # A failing worker raises here and stops the run (v3 could hang or silently miss a contig)
+    # A failing worker stops the run (v3 could hang or silently miss a contig): an exception raises here, and a worker
+    # that dies (killed when out of memory, a segfault) is noticed by run_tasks (mp.Pool alone would wait forever).
     with mp.Pool(processes=max(1, int(args.threads))) as pool:
         started = time.time()
         totals = collections.Counter()
-        for contig, contig_vaf, stats in pool.imap_unordered(parse_contig, tasks):
+        for contig, contig_vaf, stats in run_tasks(pool, tasks):
             totals.update(stats)
             print('SMuRF timing: contig {} records {} bam_checked {} seconds {:.0f} bam_seconds {:.0f}'.format(
                 contig, stats['records'], stats['bam_checked'], stats['seconds'], stats['bam_seconds']),

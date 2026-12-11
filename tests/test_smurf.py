@@ -88,6 +88,38 @@ def test_worker_error_stops_run(data, tmp_path):
     assert "Traceback" in result.stderr
 
 
+def test_killed_worker_stops_run(data, tmp_path):
+    # a worker killed with SIGKILL (as by the out-of-memory killer): mp.Pool alone waits forever; SMuRF exits 137
+    result = run_smurf(data, tmp_path, env_extra={"SMURF_TEST_KILL_CONTIG": "2"}, timeout=120)
+    assert result.returncode == 137, result.stderr
+    assert "killed with SIGKILL" in result.stderr
+
+
+def test_vcf_without_ad_stops_with_ad_counting(data, tmp_path):
+    # a caller that writes no FORMAT/AD: with AD counting every cell call would be lost; with BAM counting it runs
+    lines = []
+    with gzip.open(data / "test.vcf.gz", "rt") as fh:
+        for line in fh:
+            if line.startswith("##FORMAT=<ID=AD,"):
+                continue
+            if not line.startswith("#"):
+                cols = line.rstrip("\n").split("\t")
+                keep = [i for i, k in enumerate(cols[8].split(":")) if k != "AD"]
+                cols[8:] = [":".join(v.split(":")[i] for i in keep if i < len(v.split(":"))) for v in cols[8:]]
+                line = "\t".join(cols) + "\n"
+            lines.append(line)
+    plain = tmp_path / "noad.vcf"
+    plain.write_text("".join(lines))
+    pysam.tabix_index(str(plain), preset="vcf", force=True)
+    result = run_smurf(data, tmp_path, vcf=str(tmp_path / "noad.vcf.gz"), config=config_with(data, tmp_path, AD_CONFIG))
+    assert result.returncode != 0 and "declares no FORMAT/AD" in result.stderr, result.stderr
+    bam = tmp_path / "bam"
+    bam.mkdir()
+    result = run_smurf(data, bam, vcf=str(tmp_path / "noad.vcf.gz"),
+                       config=config_with(data, bam, "cell_counts_snv = BAM\ncell_counts_indel = BAM\n"))
+    assert result.returncode == 0, result.stderr
+
+
 def test_config_environment(data, tmp_path):
     result = run_smurf(data, tmp_path, env_extra={"SMURF_TEST_VAR": "a", "smurf_test_var": "b",
                                                   "SMURF_TEST_SECRET": "do-not-copy"})

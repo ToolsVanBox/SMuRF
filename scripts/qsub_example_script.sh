@@ -1,39 +1,28 @@
 #!/bin/bash
+# Example SGE job for SMuRF v5 (adapt the paths). Outputs in the working directory: <name>.SMuRF.vcf.gz + .tbi (all
+# records), <name>.SMuRF.filtered.vcf (PASS records), <name>_<sample>.SMuRF.filtered.vcf per sample (--split_samples),
+# <name>.SMuRF.vafplot.pdf and SMuRF_config.ini. The input VCF must be bgzipped and tabix-indexed.
+# The v3 driver / tree helper scripts are in legacy/ and do not work with v5 (see legacy/README.md).
 
 #$ -N SMuRF
 #$ -cwd
 #$ -pe threaded 8
-#$ -l h_rt=1:0:0
+#$ -l h_rt=24:0:0
 
-BGZIP=/hpc/local/CentOS7/pmc_vanboxtel/bin/samtools-bcftools-htslib-1.0_x64-linux/bin/bgzip
-TABIX=/hpc/local/CentOS7/pmc_vanboxtel/bin/samtools-bcftools-htslib-1.0_x64-linux/bin/tabix
+VCF=/path/to/file.vcf.gz                  # bgzip + tabix -p vcf first if needed
+SMURF_DIR=/path/to/SMuRF                   # this repository (or run the image: python /smurf/SMuRF.py)
 
-VCF=/path/to/file.vcf{.gz}
+BAM_ARGS=""
+for BAM in /path/to/*.bam; do             # every sample of the VCF, cells and controls
+  BAM_ARGS="$BAM_ARGS -b $BAM"
+done
 
-if [[ $VCF == *.vcf ]]; then
-  VCF_BGZIP=$VCF.gz
-  $BGZIP $VCF
-  $TABIX $VCF_BGZIP
-else
-  VCF_BGZIP=$VCF
-fi
-
-SMURF_VCF=${VCF_BGZIP%.vcf.gz}_SMuRF.vcf
-SMURF_VCF_BGZIP=$SMURF_VCF.gz
-
-. /hpc/pmc_vanboxtel/tools/SMuRF/venv_3.6/bin/activate
-
-python /hpc/pmc_vanboxtel/tools/SMuRF/SMuRF.py \
--i $VCF_BGZIP \
--b /path/to/*.bam \
--t 8 \
--bl /hpc/pmc_vanboxtel/data/Mutation_blacklists/MSC_healthyBM_raw_variants_hg38.bed \
--c CONTROL_NAME_1 \
--c CONTROL_NAME_2
-
-$BGZIP $SMURF_VCF
-$TABIX $SMURF_VCF_BGZIP
-
-python /hpc/pmc_vanboxtel/tools/SMuRF/scripts/driver_mutations_filter.py \
--i $SMURF_VCF_BGZIP \
--g /hpc/pmc_vanboxtel/data/hotspot_genes/cosmic_cancer_gene_census_09052019.txt
+python $SMURF_DIR/SMuRF.py \
+  -i $VCF \
+  $BAM_ARGS \
+  -n CONTROL_NAME_1 \
+  -n CONTROL_NAME_2 \
+  -t 8 \
+  -c $SMURF_DIR/config_30cov.ini \
+  --blacklist /path/to/blacklist.bed \
+  --split_samples
