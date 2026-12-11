@@ -36,7 +36,7 @@ import warnings
 
 import pysam
 
-__version__ = 'v5.0.0-rc2'
+__version__ = 'v5.0.0'
 
 # Defaults for every setting: the 30x configuration (config_15cov.ini or PTATO's thresholds.ini override it)
 DEFAULT_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config_30cov.ini')

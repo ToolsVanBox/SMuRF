@@ -64,7 +64,7 @@ PTATO passes its own `thresholds.ini` with `-c`. The number of worker processes 
 ## v5.0.0
 
 **Results change: the cells' counts now come from GATK's `FORMAT/AD` by default.** Use `cell_counts_snv = BAM` and
-`cell_counts_indel = BAM` for the v4 behaviour. (Release candidate `v5.0.0-rc2`: not tagged yet.)
+`cell_counts_indel = BAM` for the v4 behaviour.
 
 | Option | Default | Effect |
 |---|---|---|
