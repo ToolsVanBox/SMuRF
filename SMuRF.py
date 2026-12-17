@@ -1,490 +1,841 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
+"""
+SMuRF - Somatic Mutation Rechecker and Filtering.
 
-# Import modules
-import vcf as pyvcf
-import pysam
+Re-checks the somatic candidates of a multi-sample VCF in the BAM files of the samples and filters them.
+
+    python SMuRF.py -i <input.vcf.gz> -b <sample.bam> [-b ...] -n <control sample> -t <threads> -c <config.ini>
+
+Outputs (in the working directory): <input>.SMuRF.vcf.gz + .tbi (all records, with filters), <input>.SMuRF.filtered.vcf
+(PASS records), <input>.SMuRF.vafplot.pdf and SMuRF_config.ini (the settings used); with --split_samples also
+<input>_<sample>.SMuRF.filtered.vcf per non-control sample.
+
+v4.1.0: compressed all-records VCF; only contigs with records are processed and each gets only its own blacklist
+positions; timing per run on stderr. Same records as v4.0.1.
+v4.2.0: count_fragments option; a read with the site at its first base is used (records can differ).
+v5.0.0: cell_counts_snv / cell_counts_indel (default AD, BAM = as before) take the cells' counts from GATK's
+FORMAT/AD; only the controls, and SNV cells with exactly min_alt_reads variant reads, are read in the BAMs.
+FORMAT/CS records where CAD and VAF come from. Results change.
+  A worker that dies (killed, e.g. out of memory, or a crash) stops the run with an error instead of a hang; exit 137
+  if it was killed (SIGKILL), so a scheduler can retry with more memory. With AD counting, a VCF whose header has no
+  FORMAT/AD stops at the start (every cell call would be lost).
+
+v4.0.0: VCF handling with pysam (PyVCF 0.6.8 is unmaintained and does not install on current Python). The filter
+logic is the same as v3.0.3 (tests/test_equivalence.py); known v3 issues are kept on purpose and marked "v3:" -
+they are fixed one by one in later commits, each with its own test.
+"""
 import argparse
-import multiprocessing as mp
-import queue
-import time
-import sys
 import collections
-import subprocess
+import math
+import configparser
+import gzip
+import multiprocessing as mp
 import os
-import glob
-import pandas as pd
-#import matplotlib.pyplot as plt
-import matplotlib
-matplotlib.use('pdf')
-import matplotlib.pyplot as plt
-import numpy as np
 import re
-from sklearn.mixture import GaussianMixture
-from matplotlib.backends.backend_pdf import PdfPages
+import shutil
+import sys
+import time
 import warnings
-from configparser import SafeConfigParser
 
-# Get version from git
-#__version__ = subprocess.check_output(["git", "describe"]).strip().decode('UTF-8')
-__version__ = 'v3.0.2'
+import pysam
 
-# Set arguments
-parser = argparse.ArgumentParser()
-parser = argparse.ArgumentParser(description='Put here a description.')
-parser.add_argument('-i', '--input', type=str, help='Input indexed vcf.gz file', required=True)
-parser.add_argument('-b', '--bam', action='append', nargs="*", type=str, help='Input bam file', required=True)
-parser.add_argument('-n', '--normal', action='append', type=str, help='Normal sample name')
-parser.add_argument('-t', '--threads', type=int, help='Number of threads',default=8, required=False)
-parser.add_argument('-c','--config', default=os.path.dirname(os.path.abspath(__file__))+"/config.ini",type=str,help='Give the full path to your own ini file (default: %(default)s)')
-parser.add_argument('-v', '--version', action='version', version=__version__)
-args = parser.parse_args()
+__version__ = 'v5.0.0'
 
-# Flatten input list of bam files
-args.bam = [x for l in args.bam for x in l]
-# Set default control None if no control is given at the command line
-if not args.normal:
-    args.normal = [ None ]
+# Defaults for every setting: the 30x configuration (config_15cov.ini or PTATO's thresholds.ini override it)
+DEFAULT_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'config_30cov.ini')
 
-# cfg = configparser.ConfigParser()
-cfg = SafeConfigParser(os.environ)
-if not os.path.exists(args.config):
-    sys.stderr.write("Config file "+args.config+" does not exists\n")
-    sys.exit()
+TMP_DIR = 'SMuRF_tmp'
 
-if not args.config == os.path.dirname(os.path.abspath(__file__))+"/config.ini":
-    cfg.read([os.path.dirname(os.path.abspath(__file__))+"/config.ini", args.config])
-else:
-    cfg.read(args.config)
+# the empty block that ends every BGZF file (SAM specification)
+BGZF_EOF = bytes.fromhex('1f8b08040000000000ff0600424302001b0003000000000000000000')
 
-with open('SMuRF_config.ini', 'w') as configfile:
-    cfg.write(configfile)
+# INFO fields that some annotation tools declared as Integer although the values can be strings (e.g. "2|2").
+# v3 retyped them to String; htslib would otherwise silently read "2|2" as 2.
+STRING_INFO_FIELDS = {
+    'dbNSFP_clinvar_clnsig': "Field 'clinvar_clnsig' from dbNSFP",
+    'dbNSFP_clinvar_golden_stars': "Field 'clinvar_golden_stars' from dbNSFP",
+    'dbNSFP_hg18_chr': "Field 'hg18_chr' from dbNSFP",
+    'dbNSFP_hg19_chr': "Field 'hg19_chr' from dbNSFP",
+}
 
-# Read the vcf, fix and add fields to the header
-vcf_reader = pyvcf.Reader(filename=args.input, encoding='utf-8')
-vcf_name = os.path.basename(args.input)
-vcf_name = vcf_name.replace(".vcf.gz","")
+NEW_FORMATS = [
+    ('VAF', 'Float', 'Variant Allele Frequency calculated from the BAM file'),
+    ('CAD', 'Integer', 'Calculated Allelic Depth, used for VAF calculation'),
+    ('CS', 'String', 'Source of CAD and VAF: AD (GATK FORMAT/AD) or BAM (counted by SMuRF)'),
+    ('FT', 'String', 'Sample filter'),
+]
 
-# Create tmp directory if it does not exists
-try:
-    os.stat('./SMuRF_tmp')
-except:
-    os.mkdir('./SMuRF_tmp')
+NEW_INFOS = [
+    ('ABSENT_SAMPLES', 1, 'Integer', 'Number of samples without the variant'),
+    ('SUBCLONAL_SAMPLES', 1, 'Integer', 'Number of samples with a subclonal variant'),
+    ('CLONAL_SAMPLES', 1, 'Integer', 'Number of samples with a clonal variant'),
+    ('ABSENT_CONTROLS', 1, 'Integer', 'Number of controls without the variant'),
+    ('SUBCLONAL_CONTROLS', 1, 'Integer', 'Number of controls with a subclonal variant'),
+    ('CLONAL_CONTROLS', 1, 'Integer', 'Number of controls with a clonal variant'),
+    ('ABSENT_SAMPLE_NAMES', '.', 'String', 'Samples without the variant'),
+    ('SUBCLONAL_SAMPLE_NAMES', '.', 'String', 'Samples with a subclonal variant'),
+    ('CLONAL_SAMPLE_NAMES', '.', 'String', 'Samples with a clonal variant'),
+    ('ABSENT_CONTROL_NAMES', '.', 'String', 'Controls without the variant'),
+    ('SUBCLONAL_CONTROL_NAMES', '.', 'String', 'Controls with a subclonal variant'),
+    ('CLONAL_CONTROL_NAMES', '.', 'String', 'Controls with a clonal variant'),
+    ('PASS_QC_SAMPLES', 1, 'Integer', 'Number of samples which pass all quality control filters'),
+    ('PASS_QC_CONTROLS', 1, 'Integer', 'Number of controls which pass all quality control filters'),
+    ('FAIL_QC_SAMPLES', 1, 'Integer', 'Number of samples which failed one or multiple quality control filters'),
+    ('FAIL_QC_CONTROLS', 1, 'Integer', 'Number of controls which failed one or multiple quality control filters'),
+    ('PASS_QC_SAMPLE_NAMES', '.', 'String', 'Samples which pass all quality control filters'),
+    ('PASS_QC_CONTROL_NAMES', '.', 'String', 'Controls which pass all quality control filters'),
+    ('FAIL_QC_SAMPLE_NAMES', '.', 'String', 'Samples which failed one or multiple quality control filters'),
+    ('FAIL_QC_CONTROL_NAMES', '.', 'String', 'Controls which failed one or multiple quality control filters'),
+]
 
-# Define global variables
-vaf_dict = collections.defaultdict(list)
-responsibilities_dict = collections.defaultdict(dict)
-contig_dict = {}
-bam_sample_names = collections.defaultdict(dict)
 
-def main():
-    global vcf_reader, vaf_df, blacklist
-    vcf_reader = fix_vcf_header(vcf_reader)
-    vcf_reader = add_vcf_header(vcf_reader)
+def new_filters(cfg):
+    s = cfg['SMuRF']
+    unit = 'fragments' if s['count_fragments'] else 'reads'
+    return [
+        ('KnownVariant', 'Known population variant (' + s['known_variant_desc'] + ')'),
+        ('BadMQ', 'Variant with MQ <' + str(s['mq'])),
+        ('BadQual', 'Variant with a QUAL <' + str(s['qual_min'])),
+        ('MultiAllelic', 'Variant has multiple alternative alleles'),
+        ('BlackList', 'Variant exists in a blacklist'),
+        ('Indel', 'Variant is an indel'),
+        ('ControlEvidence', 'Variant is also found in a control based on the GT'),
+        ('NoSampleEvidence', 'Variant is not found in any of the samples based on the GT'),
+        ('AllSamplesFailedQC', 'All samples failed the quality control'),
+        ('AllControlsFailedQC', 'All controls failed the quality control'),
+        ('ControlSubclonal', 'Variant is found as subclonal in a control based on the recalculated VAF'),
+        ('ControlClonal', 'Variant is found as clonal in a control based on the recalculated VAF'),
+        ('NoClonalSample', 'Variant is not found as clonal in any of the samples based on the recalculated VAF'),
+        ('OverlappingIndelInControl', 'Overlapping indel found in control'),
+        ('NoMQtag', 'No MQ tag found in info field'),
+        ('FlankingControlEvidence', 'Flanking indel found in control'),
+        # Sample filters (used in FORMAT/FT)
+        ('LowCov', 'Variant has a coverage <' + str(s['coverage']) + ' in this sample/control'),
+        ('NoGenoType', 'Genotype is empty for this sample/control'),
+        ('isRef', 'Genotype is a reference (i.e. reference 0/0)'),
+        ('isVariant', 'Genotype is a variant (i.e. not reference 0/0)'),
+        ('LowGQ', 'Variant has a low genome quality for this sample/control'),
+    ] + ([('LowAltReads', 'Sample has fewer than ' + str(s['min_alt_reads']) + ' ' + unit + ' with the variant (sample only)'
+             + ('; split multi-allelic records: ' + str(max(s['min_alt_reads'], s['ma_min_alt_reads']))
+                if s['ma_rescue'] else ''))]
+         if s['min_alt_reads'] > 0 or s['ma_rescue'] else []) + (
+        [('SpanningDeletion', 'Split multi-allelic record of a spanning deletion allele (*)'),
+         ('OtherAllele', 'Split multi-allelic record: sample has more than ' + str(s['ma_max_other_reads']) +
+          ' ' + unit + ' with another allele (sample only)')] if s['ma_rescue'] else [])
 
-    blacklist = create_blacklist()
 
-    for contig in vcf_reader.contigs:
-        contig_dict[contig] = vcf_reader.contigs[contig][1]
+# ---------------------------------------------------------------------------------------------------------------
+# Command line and config
+# ---------------------------------------------------------------------------------------------------------------
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description='SMuRF: re-check and filter somatic variants in the BAM files.')
+    parser.add_argument('-i', '--input', type=str, help='Input indexed vcf.gz file', required=True)
+    parser.add_argument('-b', '--bam', action='append', nargs="*", type=str, help='Input bam file', required=True)
+    parser.add_argument('-n', '--normal', action='append', type=str, help='Normal sample name')
+    parser.add_argument('-t', '--threads', type=int, help='Number of threads', default=8, required=False)
+    parser.add_argument('-c', '--config', default=DEFAULT_CONFIG, type=str,
+                        help='Give the full path to your own ini file (default: %(default)s)')
+    parser.add_argument('--blacklist', type=str,
+                        help='Blacklist file(s) (.bed or .vcf, comma separated); overrides `blacklist` in the config, '
+                             'so the config can be the same on every system')
+    parser.add_argument('-s', '--split_samples', action='store_true',
+                        help='Also write one VCF per (non-control) sample: <input>_<sample>.SMuRF.filtered.vcf with the '
+                             'PASS records in which the sample is clonal and passed QC')
+    parser.add_argument('-v', '--version', action='version', version=__version__)
+    args = parser.parse_args(argv)
+    args.bam = [x for sub in args.bam for x in sub]           # flatten
+    if not args.normal:
+        args.normal = [None]
+    return args
 
-    contig_list = dict(sorted(contig_dict.items(), key=lambda contig_dict: contig_dict[1], reverse=True)).keys()
 
-    # Create an input queue with the contigs and an empty output queue
-    q = mp.Queue()
-    q_out = mp.Queue()
-    for contig in contig_list:
-        q.put(contig)
-
-    # Create number of processes to parse the vcf file
-    processes = [mp.Process(target=parse_chr_vcf, args=(q, q_out, vcf_reader, args.bam)) for x in range(int(args.threads))]
-
-    for p in processes:
-        p.start()
-    liveprocs = list(processes)
-    while liveprocs:
-        time.sleep(5)
-        try:
-            while 1:
-                for s,v in q_out.get(block=False, timeout=1).items():
-                    vaf_dict[s].extend(v)
-        except queue.Empty:
-            pass
-    # Give tasks a chance to put more data in
-        time.sleep(10)
-        if not q.empty():
-            continue
-        liveprocs = [p for p in liveprocs if p.is_alive()]
-
-    for p in processes:
-        p.join()
-
-def parse_chr_vcf(q, q_out, contig_vcf_reader, bams):
+def read_config(path):
     """
-    Function to parse the vcf per contig.
-    Write the new record to a vcf file.
-    Input: Queue object
-    Input: Queue out object
-    Input: VCF reader object
-    Input: List with the bam names
+    The package config_30cov.ini gives the defaults, a user config overrides them. Values may refer to environment
+    variables as %(NAME)s (e.g. PTATO's %(projectDir)s), as in v3.
     """
-    while True:
-        try:
-            # Get contig one by one from the queue
-            contig = q.get(block=False,timeout=1)
-            contig_vaf = collections.defaultdict(list)
-            contig_vcf_flag_writer = pyvcf.Writer(open('./SMuRF_tmp/{}.SMuRF.vcf'.format(contig),'w', encoding='utf-8'), contig_vcf_reader)
-            try:
-                # Try to parse the specific contig from the vcf
-                contig_vcf_reader.fetch(contig)
-            except:
-                # Skip contig if it is not present in the vcf file
+    default = DEFAULT_CONFIG
+    if not os.path.exists(path):
+        sys.exit("Config file " + path + " does not exists")
+    # v3 passed os.environ as is: it crashed when two variables differ only in case (NO_PROXY / no_proxy) or a
+    # referenced value contains '%'. Keys are case-insensitive in configparser: first one wins, '%' kept literally.
+    env = {}
+    for key, value in os.environ.items():
+        env.setdefault(key.lower(), value.replace('%', '%%'))
+    cfg = configparser.ConfigParser(defaults=env)
+    cfg.read([default, path] if path != default else [path])
+    return cfg
+
+
+def write_config(cfg, path):
+    """The settings used, without the environment (v3 also wrote every environment variable into this file)."""
+    out = configparser.ConfigParser(interpolation=None)
+    env = set(cfg.defaults())
+    for section in cfg.sections():
+        out.add_section(section)
+        for key, value in cfg.items(section, raw=True):
+            if key in env and key not in cfg._sections[section]:
                 continue
-            # print( "blacklist", blacklist )
-            for record in contig_vcf_reader.fetch(contig):
-                known = False
-                if type(record.FILTER) != list:
-                    record.FILTER = []
-                if not record.FILTER:
-                    chr = record.CHROM
-                    chr = chr.lower()
-                    chr = re.sub("chr|chrom", "", chr)
-             
-#                    if (len(record.ALT[0]) > 1):
-#                        check_flanking_indels(record, contig_vcf_reader)
-                    if 'known_variant_flag_ids' in cfg['SMuRF'] and 'known_variant_flag_values' in cfg['SMuRF']:
-                        flag_ids = cfg['SMuRF']['known_variant_flag_ids'].split(" ")
-                        flag_values = cfg['SMuRF']['known_variant_flag_values'].split(" ")
-                        if 'CSQ' in record.INFO:
-                            if check_VEP_CSQ(contig_vcf_reader, flag_ids, flag_values, record):
- #                               record.FILTER.append("KnownVariant")
-                                known = True
-                                                    
-                        for i in range(0, len(flag_ids)):
-                            flag_id = flag_ids[i]
-                            flag_value = float(flag_values[i])
-                            if flag_id in record.INFO and record.INFO[flag_id][0] > flag_value:
-#                                record.FILTER.append("KnownVariant")
-                                known = True
-                                break
- #                       if next:
-#                            continue
-                    if known:
-                        record.FILTER.append("KnownVariant")
-                    elif "MQ" not in record.INFO:
-                        record.FILTER.append("NoMQtag")
-                    elif record.ID and "COSM" not in record.ID and cfg['SMuRF']['known_variant_flag_ids'] == '':
-                        record.FILTER.append('KnownVariant')
-                    elif record.QUAL < int(cfg['SMuRF']['qual']):
-                        record.FILTER.append('BadQual')
-                    elif len(record.ALT) > 1:
-                        record.FILTER.append('MultiAllelic')
-                    elif record.INFO['MQ'] < int(cfg['SMuRF']['mq']):
-                        record.FILTER.append('BadMQ')
-                    elif chr in blacklist and record.POS in blacklist[chr]:
-                        record.FILTER.append("BlackList")
-                    elif (len(record.ALT[0]) > 1 or len(record.REF) > 1) and not cfg['SMuRF']['indel']:
-                        record.FILTER.append("Indel")
-                    elif sample_quality_control( record ):
-                        for s,v in calculate_vaf( record ).items():
-                            if ( not record.FILTER or record.FILTER == ['NoClonalSample'] ):
-                                contig_vaf[s].append(v)
-                contig_vcf_flag_writer.write_record(record)
-            q_out.put( contig_vaf )
+            out.set(section, key, value)
+    with open(path, 'w') as fh:
+        out.write(fh)
 
-        # Break the loop if the queue is empty
-        except queue.Empty:
-            break
 
-def check_VEP_CSQ( tmp_reader, f_ids, f_values, record):
-    description = tmp_reader.infos['CSQ'][3].split("|")
+def config_values(cfg, n_samples):
+    """
+    Plain dict of the [SMuRF] settings (picklable for the worker processes), plus the derived values:
+    - qual_min: with `qual_ref`, the batch-size-adjusted site QUAL cutoff qual_ref - 10 x log10(N samples in the
+      VCF); without it, `qual` (v3 behaviour);
+    - min_alt_reads: minimum reads with the variant for a sample to count as a carrier (0 = no minimum, v3).
+    """
+    s = {key: cfg['SMuRF'][key] for key in cfg._sections['SMuRF']}
+    if s.get('qual_ref', '').strip():
+        s['qual_min'] = round(float(s['qual_ref']) - 10 * math.log10(max(1, n_samples)), 2)
+    else:
+        s['qual_min'] = float(s['qual'])
+    s['min_alt_reads'] = int(s.get('min_alt_reads', '0') or 0)
+    s['count_fragments'] = as_bool(s.get('count_fragments', 'False'))
+    for kind in ('snv', 'indel'):
+        source = (s.get('cell_counts_' + kind, 'AD') or 'AD').strip().upper()
+        if source not in ('BAM', 'AD'):
+            raise ValueError('cell_counts_{} must be BAM or AD, not {}'.format(kind, source))
+        s['cell_counts_' + kind] = source
+    s['ma_rescue'] = as_bool(s.get('multiallelic_rescue', 'False'))
+    s['ma_min_alt_reads'] = int(s.get('ma_min_alt_reads', '2') or 0)
+    s['ma_max_other_reads'] = int(s.get('ma_max_other_reads', '0') or 0)
+    if s.get('known_variant_info', '').strip():
+        s['known_variant_desc'] = 'INFO/{} >= {}'.format(s['known_variant_info'].strip(), s.get('known_variant_min', '1'))
+    else:
+        s['known_variant_desc'] = 'variant has already an ID, excluding COSMIC_IDs'
+    return s
+
+
+def get_command_line(args):
+    cmdline = [sys.argv[0]]
+    for arg in vars(args):
+        if type(getattr(args, arg)) is list:
+            for a in getattr(args, arg):
+                cmdline.append('--{} {}'.format(arg, str(a)))
+        else:
+            cmdline.append('--{} {}'.format(arg, str(getattr(args, arg))))
+    return '"{}"'.format(" ".join(cmdline))
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Input, header, blacklist
+# ---------------------------------------------------------------------------------------------------------------
+def prepare_input(vcf_path):
+    """
+    Use the input as it is, unless it declares one of STRING_INFO_FIELDS with a non-String type: then write a copy
+    with those header lines retyped to String (htslib parses values with the declared type).
+    """
+    with pysam.VariantFile(vcf_path) as vcf:
+        wrong = [k for k in STRING_INFO_FIELDS if k in vcf.header.info and vcf.header.info[k].type != 'String']
+    if not wrong:
+        return vcf_path
+    fixed = os.path.join(TMP_DIR, 'input.retyped.vcf.gz')
+    pattern = re.compile(r'^##INFO=<ID=(' + '|'.join(map(re.escape, wrong)) + r'),')
+    with gzip.open(vcf_path, 'rt', encoding='utf-8') as fin, pysam.BGZFile(fixed, 'wb') as fout:
+        for line in fin:
+            m = pattern.match(line)
+            if m:
+                line = '##INFO=<ID={},Number=1,Type=String,Description="{}">\n'.format(
+                    m.group(1), STRING_INFO_FIELDS[m.group(1)])
+            fout.write(line.encode('utf-8'))
+    pysam.tabix_index(fixed, preset='vcf', force=True)
+    return fixed
+
+
+def add_header_lines(header, cfg, cmdline):
+    """The header changes of v3 (fix_vcf_header + add_vcf_header)."""
+    for key, desc in STRING_INFO_FIELDS.items():
+        if key not in header.info:
+            header.info.add(key, 1, 'String', desc)
+    header.add_meta('SMuRFVersion', __version__)
+    header.add_meta('SMuRFCmd', cmdline)
+    header.add_meta('SMuRFQualMin', str(cfg['SMuRF']['qual_min']))
+    header.add_meta('SMuRFCellCounts', 'SNV:{},indel:{}'.format(cfg['SMuRF']['cell_counts_snv'],
+                                                              cfg['SMuRF']['cell_counts_indel']))
+    header.add_meta('SMuRFCountUnit', 'fragment' if cfg['SMuRF']['count_fragments'] else 'read')
+    for key, typ, desc in NEW_FORMATS:
+        if key not in header.formats:
+            header.formats.add(key, '.', typ, desc)
+    for key, desc in new_filters(cfg):
+        if key not in header.filters:
+            header.filters.add(key, None, None, desc)
+    for key, number, typ, desc in NEW_INFOS:
+        if key not in header.info:
+            header.info.add(key, number, typ, desc)
+    if cfg['SMuRF']['ma_rescue'] and 'MA_RESCUED' not in header.info:
+        header.info.add('MA_RESCUED', 0, 'Flag', 'Allele of a split multi-allelic record that passed the per-allele '
+                        'evidence rules (rule R1)')
+
+
+def create_blacklist(blacklist_setting):
+    """{chromosome without chr/chrom prefix, lower case: set of 1-based positions}"""
+    blacklist = collections.defaultdict(set)
+    for bl in blacklist_setting.split(","):
+        is_bed = bl.endswith(".bed")
+        if not is_bed and not bl.endswith(".vcf"):
+            warnings.warn("""The blacklist: {0} is not a .vcf or .bed file. Continuing with the following assumptions:\n
+                          Column 1: Chromosome\n
+                          Column 2: 1-based position\n
+                          Header/Comments: #""".format(bl))
+        with open(bl) as fh:
+            for line in fh:
+                line = line.split('#', 1)[0]       # comment="#" in v3 (pandas)
+                if not line.strip():
+                    continue
+                cols = line.rstrip('\n').split('\t')
+                pos = int(cols[1]) + (1 if is_bed else 0)   # BED is 0-based
+                blacklist[normalise_chrom(cols[0])].add(pos)
+    return dict(blacklist)
+
+
+def as_bool(value):
+    """ini boolean (True/False, yes/no, on/off, 1/0); an invalid value stops SMuRF."""
+    states = configparser.ConfigParser.BOOLEAN_STATES
+    if str(value).strip().lower() not in states:
+        sys.exit("Not a boolean in the config: {!r}".format(value))
+    return states[str(value).strip().lower()]
+
+
+def normalise_chrom(chrom):
+    return re.sub("chr|chrom", "", chrom.lower())
+
+
+def get_sample_name(bam_path):
+    """SM of the first read group, or False without one."""
+    with pysam.AlignmentFile(bam_path, 'rb') as bam:
+        header = bam.header.to_dict()
+    rg = header.get('RG')
+    if not rg:
+        return False
+    return rg[0]['SM'] if type(rg) is list else rg['SM']
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Per-record logic (same order and decisions as v3)
+# ---------------------------------------------------------------------------------------------------------------
+def gt_string(sample):
+    """The GT as written in the VCF ('0/1', '0|1', './.', '.')."""
+    alleles = sample['GT'] if 'GT' in sample else None
+    if alleles is None:
+        return None
+    sep = '|' if sample.phased else '/'
+    return sep.join('.' if a is None else str(a) for a in alleles)
+
+
+def check_vep_csq(header, f_ids, f_values, record):
+    description = header.info['CSQ'].description.split("|")
     f_idx = [None] * len(f_ids)
     for i in range(0, len(f_ids)):
         if f_ids[i] in description:
-            f_idx[i] = description.index( f_ids[i] )
-    
-    csq = record.INFO['CSQ'][0].split("|")
+            f_idx[i] = description.index(f_ids[i])
+    csq = record.info['CSQ'][0].split("|")
     for i in range(0, len(f_values)):
-        if f_idx[i]:
+        if f_idx[i]:                                       # v3: index 0 is never used
             if csq[f_idx[i]] and float(csq[f_idx[i]]) > float(f_values[i]):
-                return( True )
-
-    return( False )
-
-def check_flanking_indels( record, contig_vcf_reader):
-    for record2 in contig_vcf_reader.fetch(record.CHROM, record.POS-int(cfg['SMuRF']['indel_flank']), record.POS+int(cfg['SMuRF']['indel_flank'])):
-        if (len(record2.ALT[0]) > 1):
-            if (record2.CHROM == record.CHROM and record2.POS == record.POS):
-                continue
-            for call in (record2.samples):
-                sample = True
-                if call.sample in args.normal:
-                    sample = False
-                if not sample and (call['GT'] == '0/1' or call['GT'] == '1/1' or call['GT'] == '0|1' or call['GT'] == '1|1'):
-                    record.FILTER.append("FlankingControlEvidence")
-                    return( 1 )
-    return( 1 )
+                return True
+    return False
 
 
-def get_command_line():
+def is_split_multiallelic(record):
     """
-    Function to get the commandline arguments
-    Return: A string with the actual command.
+    One allele of a multi-allelic record split by `bcftools norm -m -any --old-rec-tag MA_ORIG`: MA_ORIG holds the
+    original record (CHROM|POS|REF|ALT[|allele]) and its ALT has more than one allele.
     """
-    cmdline = [sys.argv[0]]
-    for arg in vars(args):
-        if type(getattr(args,arg)) is list:
-            for a in getattr(args,arg):
-                    cmdline.append('--{} {}'.format(arg,str(a)))
-        else:
-            cmdline.append('--{} {}'.format(arg,str(getattr(args,arg))))
-    return( '"{}"'.format(" ".join(cmdline)) )
+    if 'MA_ORIG' not in record.info:
+        return False
+    value = record.info['MA_ORIG']
+    if isinstance(value, (tuple, list)):      # pysam splits the value at the commas of the original ALT list
+        value = ','.join(str(v) for v in value)
+    parts = str(value).split('|')
+    return len(parts) > 3 and ',' in parts[3]
 
-def fix_vcf_header( vcf_reader ):
+
+def gq_from_pl(call):
+    """GQ from the (split) record's own PL: second-lowest minus lowest, capped at 99 as GATK; None without PL."""
+    pl = call['PL'] if 'PL' in call else None
+    if not pl or any(v is None for v in pl) or len(pl) < 2:
+        return None
+    lowest = sorted(pl)
+    return min(99, lowest[1] - lowest[0])
+
+
+def first_value(value):
+    return value[0] if isinstance(value, (tuple, list)) else value
+
+
+def id_rule(s):
     """
-    Function to fix fields in the vcf header
-    Input: A vcf reader object
-    Return: The vcf reader object with fixed headers
+    v3's 'a record with an ID (not COSMIC) is a known variant': active only when known_variant_flag_ids is present
+    and empty, and no population-frequency key (known_variant_info) is set. v3 crashed with a KeyError on a record
+    with an ID when the key was absent; now an absent key means the rule is off.
     """
-    #dbNSFP_clinvar_clnsig has a Integer type but sometimes it is a String, e.g. 2|2
-    vcf_reader.infos['dbNSFP_clinvar_clnsig'] = pyvcf.parser._Info("dbNSFP_clinvar_clnsig",1,"String","Field 'clinvar_clnsig' from dbNSFP", None, None)
-    #dbNSFP_clinvar_golden_stars has a Integer type but sometimes it is a String, e.g. 0|1
-    vcf_reader.infos['dbNSFP_clinvar_golden_stars'] = pyvcf.parser._Info("dbNSFP_clinvar_golden_stars",1,"String","Field 'clinvar_golden_stars' from dbNSFP", None, None)
-    vcf_reader.infos['dbNSFP_hg18_chr'] = pyvcf.parser._Info("dbNSFP_hg18_chr",1,"String","Field 'hg18_chr' from dbNSFP", None, None)
-    vcf_reader.infos['dbNSFP_hg19_chr'] = pyvcf.parser._Info("dbNSFP_hg19_chr",1,"String","Field 'hg19_chr' from dbNSFP", None, None)
-    return( vcf_reader )
+    return not s.get('known_variant_info', '').strip() and s.get('known_variant_flag_ids') == ''
 
-def add_vcf_header( vcf_reader ):
+
+def site_filters(record, header, s, blacklist):
+    """Site-level checks of v3 (the if/elif chain); returns the filter list, empty = continue to sample QC."""
+    filters = []
+    known = False
+    chrom = normalise_chrom(record.chrom)
+    # v3: only active with a key 'known_variant_flag_values'; the production ini has 'know_variant_flag_values'
+    if 'known_variant_flag_ids' in s and 'known_variant_flag_values' in s:
+        flag_ids = s['known_variant_flag_ids'].split(" ")
+        flag_values = s['known_variant_flag_values'].split(" ")
+        if 'CSQ' in record.info:
+            if check_vep_csq(header, flag_ids, flag_values, record):
+                known = True
+        for i in range(0, len(flag_ids)):
+            if flag_ids[i] in record.info and first_value(record.info[flag_ids[i]]) > float(flag_values[i]):
+                known = True
+                break
+    # S7: population-frequency marker in INFO, e.g. GNOMAD_COMMON (Number=A, 1 = common allele) from ASAP's
+    # gnomAD module; the value for the first ALT (multi-allelic records are filtered below)
+    key = s.get('known_variant_info', '').strip()
+    if key and key in record.info:
+        value = first_value(record.info[key])
+        if value is not None and float(value) >= float(s.get('known_variant_min', '1')):
+            known = True
+    is_indel = len(record.alts[0]) > 1 or len(record.ref) > 1
+    split_ma = is_split_multiallelic(record)
+    if known:
+        filters.append("KnownVariant")
+    elif "MQ" not in record.info:
+        filters.append("NoMQtag")
+    elif record.id and "COSM" not in record.id and id_rule(s):
+        filters.append('KnownVariant')
+    elif record.qual < s['qual_min']:
+        filters.append('BadQual')
+    elif len(record.alts) > 1 or (split_ma and not s['ma_rescue']):
+        filters.append('MultiAllelic')         # S9: a split record counts as multi-allelic unless rescue is on
+    elif split_ma and record.alts[0] == '*':
+        filters.append('SpanningDeletion')
+    elif record.info['MQ'] < int(s['mq']):
+        filters.append('BadMQ')
+    elif chrom in blacklist and record.pos in blacklist[chrom]:
+        filters.append("BlackList")
+    elif is_indel and not as_bool(s['indel']):            # v3 tested the string: 'False' is true, never filtered
+        filters.append("Indel")
+    return filters
+
+
+def sample_quality_control(record, filters, s, normals, ma=False):
     """
-    Function to add a new field to the vcf header
-    Input: A vcf reader object
-    Return: The vcf reader object with new headers added
+    Genotype-based QC per sample (v3 sample_quality_control). Sets FORMAT/FT, may add a filter and INFO fields.
+    Returns True if the record goes on to the BAM check.
+    ma (S9, one allele of a split multi-allelic record): a genotype with a missing allele (another allele, '0/.')
+    counts as NoGenoType - so a control carrying another allele removes the record - and GQ comes from the
+    record's own PL instead of the GQ inherited from the original record.
     """
-    # Metadata
-    vcf_reader.metadata['SMuRFCmd'] = [get_command_line()]
-
-    # Formats
-    vcf_reader.formats['VAF'] = pyvcf.parser._Format('VAF',None,'Float','Variant Allele Frequency calculated from the BAM file')
-    vcf_reader.formats['CAD'] = pyvcf.parser._Format('CAD',None,'Integer','Calculated Allelic Depth, used for VAF calculation')
-    vcf_reader.formats['FT'] = pyvcf.parser._Format('FT',None,'String','Sample filter')
-
-    # Filters
-    vcf_reader.filters['KnownVariant'] = pyvcf.parser._Filter('KnownVariant','Variant has already an ID, excluding COSMIC_IDs')
-    vcf_reader.filters['BadMQ'] = pyvcf.parser._Filter('BadMQ', 'Variant with MQ <'+str(cfg['SMuRF']['mq']))
-    vcf_reader.filters['BadQual'] = pyvcf.parser._Filter('BadQual','Variant with a QUAL <'+str(cfg['SMuRF']['qual']))
-    vcf_reader.filters['MultiAllelic'] = pyvcf.parser._Filter('MultiAllelic', 'Variant has multiple alternative alleles')
-    vcf_reader.filters['BlackList'] = pyvcf.parser._Filter('BlackList', 'Variant exists in a blacklist')
-    vcf_reader.filters['Indel'] = pyvcf.parser._Filter('Indel','Variant is an indel')
-    vcf_reader.filters['ControlEvidence'] = pyvcf.parser._Filter('ControlEvidence','Variant is also found in a control based on the GT')
-    vcf_reader.filters['NoSampleEvidence'] = pyvcf.parser._Filter('NoSampleEvidence','Variant is not found in any of the samples based on the GT')
-    vcf_reader.filters['AllSamplesFailedQC'] = pyvcf.parser._Filter('AllSamplesFailedQC', 'All samples failed the quality control')
-    vcf_reader.filters['AllControlsFailedQC'] = pyvcf.parser._Filter('AllControlsFailedQC', 'All controls failed the quality control')
-    vcf_reader.filters['ControlSubclonal'] = pyvcf.parser._Filter('ControlSubclonal', 'Variant is found as subclonal in a control based on the recalculated VAF')
-    vcf_reader.filters['ControlClonal'] = pyvcf.parser._Filter('ControlClonal', 'Variant is found as clonal in a control based on the recalculated VAF')
-    vcf_reader.filters['NoClonalSample'] = pyvcf.parser._Filter('NoClonalSample', 'Variant is not found as clonal in any of the samples based on the recalculated VAF')
-    vcf_reader.filters['OverlappingIndelInControl'] = pyvcf.parser._Filter('OverlappingIndelInControl', 'Overlapping indel found in control')
-    vcf_reader.filters['NoMQtag'] = pyvcf.parser._Filter('NoMQtag', 'No MQ tag found in info field')
-    vcf_reader.filters['FlankingControlEvidence'] = pyvcf.parser._Filter('FlankingControlEvidence', 'Flanking indel found in control')
-
-    # Sample filters
-    vcf_reader.filters['LowCov'] = pyvcf.parser._Filter('LowCov', 'Variant has a coverage <'+str(cfg['SMuRF']['coverage'])+' in this sample/control')
-    vcf_reader.filters['NoGenoType'] = pyvcf.parser._Filter('NoGenoType', 'Genotype is empty for this sample/control')
-    vcf_reader.filters['isRef'] = pyvcf.parser._Filter('isRef', 'Genotype is a reference (i.e. reference 0/0)')
-    vcf_reader.filters['isVariant'] = pyvcf.parser._Filter('isVariant', 'Genotype is a variant (i.e. not reference 0/0)')
-    vcf_reader.filters['LowGQ'] = pyvcf.parser._Filter('LowGQ', 'Variant has a low genome quality for this sample/control')
-
-    # Infos
-    vcf_reader.infos['ABSENT_SAMPLES'] = pyvcf.parser._Info('ABSENT_SAMPLES',1,'Integer','Number of samples without the variant', None, None)
-    vcf_reader.infos['SUBCLONAL_SAMPLES'] = pyvcf.parser._Info('SUBCLONAL_SAMPLES',1,'Integer','Number of samples with a subclonal variant', None, None)
-    vcf_reader.infos['CLONAL_SAMPLES'] = pyvcf.parser._Info('CLONAL_SAMPLES',1,'Integer','Number of samples with a clonal variant', None, None)
-    vcf_reader.infos['ABSENT_CONTROLS'] = pyvcf.parser._Info('ABSENT_CONTROLS',1,'Integer','Number of controls without the variant', None, None)
-    vcf_reader.infos['SUBCLONAL_CONTROLS'] = pyvcf.parser._Info('SUBCLONAL_CONTROLS',1,'Integer','Number of controls with a subclonal variant', None, None)
-    vcf_reader.infos['CLONAL_CONTROLS'] = pyvcf.parser._Info('CLONAL_CONTROLS',1,'Integer','Number of controls with a clonal variant', None, None)
-    vcf_reader.infos['ABSENT_SAMPLE_NAMES'] = pyvcf.parser._Info('ABSENT_SAMPLE_NAMES',None,'String','Samples without the variant', None, None)
-    vcf_reader.infos['SUBCLONAL_SAMPLE_NAMES'] = pyvcf.parser._Info('SUBCLONAL_SAMPLE_NAMES',None,'String','Samples with a subclonal variant', None, None)
-    vcf_reader.infos['CLONAL_SAMPLE_NAMES'] = pyvcf.parser._Info('CLONAL_SAMPLE_NAMES',None,'String','Samples with a clonal variant', None, None)
-    vcf_reader.infos['ABSENT_CONTROL_NAMES'] = pyvcf.parser._Info('ABSENT_CONTROL_NAMES',None,'String','Controls without the variant', None, None)
-    vcf_reader.infos['SUBCLONAL_CONTROL_NAMES'] = pyvcf.parser._Info('SUBCLONAL_CONTROL_NAMES',None,'String','Controls with a subclonal variant', None, None)
-    vcf_reader.infos['CLONAL_CONTROL_NAMES'] = pyvcf.parser._Info('CLONAL_CONTROL_NAMES',None,'String','Controls with a clonal variant', None, None)
-    vcf_reader.infos['PASS_QC_SAMPLES'] = pyvcf.parser._Info('PASS_QC_SAMPLES',1,'Integer','Number of samples which pass all quality control filters', None, None)
-    vcf_reader.infos['PASS_QC_CONTROLS'] = pyvcf.parser._Info('PASS_QC_CONTROLS',1,'Integer','Number of controls which pass all quality control filters', None, None)
-    vcf_reader.infos['FAIL_QC_SAMPLES'] = pyvcf.parser._Info('FAIL_QC_SAMPLES',1,'Integer','Number of samples which failed one or multiple quality control filters', None, None)
-    vcf_reader.infos['FAIL_QC_CONTROLS'] = pyvcf.parser._Info('FAIL_QC_CONTROLS',1,'Integer','Number of controls which failed one or multiple quality control filters', None, None)
-    vcf_reader.infos['PASS_QC_SAMPLE_NAMES'] = pyvcf.parser._Info('PASS_QC_SAMPLE_NAMES',None,'String','Samples which pass all quality control filters', None, None)
-    vcf_reader.infos['PASS_QC_CONTROL_NAMES'] = pyvcf.parser._Info('PASS_QC_CONTROL_NAMES',None,'String','Controls which pass all quality control filters', None, None)
-    vcf_reader.infos['FAIL_QC_SAMPLE_NAMES'] = pyvcf.parser._Info('FAIL_QC_SAMPLE_NAMES',None,'String','Samples which failed one or multiple quality control filters', None, None)
-    vcf_reader.infos['FAIL_QC_CONTROL_NAMES'] = pyvcf.parser._Info('FAIL_QC_CONTROL_NAMES',None,'String','Controls which failed one or multiple quality control filters', None, None)
-
-    return( vcf_reader )
-
-def get_sample_name( bamfile ):
-    """
-    Function to get the sample name from the bam file
-    Input: An AlignmentFile object of the bam file
-    Return: The sample or False if there is no SM tag in the bam header
-    """
-    header = bamfile.header
-    sample_name = False
-    if 'RG' in header:
-        if type(header['RG']) is list:
-            sample_name = header['RG'][0]['SM']
-        else:
-            sample_name = header['RG']['SM']
-
-    return( sample_name )
-
-def check_pileupread( pileupread ):
-    """
-    Function to check a pileup read.
-    Returns True if the read needs to be kept and returns False if read can be skipped.
-    Input: Pileupread object
-    Return: True or False
-    """
+    qc = collections.defaultdict(dict)
+    no_sample_evidence = 0
+    control_evidence = False
     check = True
-    if pileupread.alignment.is_duplicate:
-        check = False
-    elif pileupread.is_del:
-        check = False
-    elif pileupread.is_refskip:
-        check = False
-    elif not pileupread.query_position:
-        check = False
-    elif pileupread.alignment.mapq < int(cfg['SMuRF']['mapq']):
-        check = False
-    elif pileupread.alignment.query_qualities[pileupread.query_position] < int(cfg['SMuRF']['base_phred_quality']):
-        check = False
+    indel = len(record.ref) > 1 or len(record.alts[0]) > 1
 
-    return( check )
+    def gq_low(gq, indel_key, snv_key):
+        return not gq or gq < int(s[indel_key if indel else snv_key])
 
-def update_call_data( call, edit_keys, edit_values, vcf_reader ):
-    """
-    Function to add or update a field to the format field.
-    This will be automatically update in the call object
-    Input: A call object
-    Input: A list with format fields
-    Input: A list with format values
-    """
-    f_keys = list(vcf_reader.formats.keys())
-    d = dict(call.data._asdict())
-    f_vals = []
-    for key in f_keys:
-        if key in edit_keys:
-            f_vals.append(edit_values[edit_keys.index(key)] )
-        elif key in d:
-            f_vals.append(d[key] )
+    for name, call in record.samples.items():
+        call['FT'] = '.'
+        is_sample = name not in normals
+        gt = gt_string(call)
+        dp = call['DP'] if 'DP' in call else None
+        gq = call['GQ'] if 'GQ' in call else None
+        if ma:
+            gq = gq_from_pl(call)
+        if gt == './.' or gt == '.|.' or (ma and gt is not None and '.' in gt):
+            qc[is_sample][name] = 'NoGenoType'
+        elif dp is None or dp < int(s['coverage']):
+            qc[is_sample][name] = 'LowCov'
+        elif is_sample:
+            if gt == '0/0' or gt == '0|0':
+                no_sample_evidence += 1
+                qc[is_sample][name] = 'LowGQ' if gq_low(gq, 'indel_gq_homref', 'sample_gq_homref') else 'PASS'
+            elif gt == '1/1' or gt == '1|1':
+                qc[is_sample][name] = 'LowGQ' if gq_low(gq, 'indel_gq_homozygous', 'sample_gq_homozygous') else 'PASS'
+            elif gt == '0/1' or gt == '0|1':
+                qc[is_sample][name] = 'LowGQ' if gq_low(gq, 'indel_gq_heterozygous', 'sample_gq_heterozygous') else 'PASS'
         else:
-            f_vals.append(None)
-    handy_dict = dict(zip(f_keys, f_vals))
-    f_keys.remove('GT')
-    f_keys.insert(0,'GT')
-    call.data = collections.namedtuple('CallData',f_keys)(**handy_dict)
+            if gt == '0/1' or gt == '0|1':
+                control_evidence = True
+                qc[is_sample][name] = 'LowGQ' if gq_low(gq, 'indel_gq_heterozygous', 'control_gq_heterozygous') else 'isVariant'
+            elif gt == '1/1' or gt == '1|1':
+                control_evidence = True
+                qc[is_sample][name] = 'LowGQ' if gq_low(gq, 'indel_gq_homozygous', 'control_gq_homozygous') else 'isVariant'
+            elif gt == '0/0' or gt == '0|0':
+                qc[is_sample][name] = 'LowGQ' if gq_low(gq, 'indel_gq_homref', 'control_gq_homref') else 'PASS'
+        if name in qc[is_sample]:
+            call['FT'] = qc[is_sample][name]
 
-def gmm( X ):
+    if control_evidence:
+        filters.append('ControlEvidence')
+        check = False
+    elif len(qc[True]) == no_sample_evidence:
+        filters.append('NoSampleEvidence')
+        check = False
+    elif len(qc[False]) > 0 and list(qc[False].values()).count('PASS') == 0:
+        filters.append('AllControlsFailedQC')
+        check = False
+    elif list(qc[True].values()).count('PASS') == 0:
+        filters.append('AllSamplesFailedQC')
+        check = False
+    else:
+        set_qc_info(record, qc)
+    return check
+
+
+def set_info(record, key, value):
+    """Empty name lists are left out (v3 wrote 'KEY=')."""
+    if isinstance(value, list) and not value:
+        if key in record.info:
+            del record.info[key]
+        return
+    record.info[key] = value
+
+
+def set_qc_info(record, qc):
+    samples, controls = qc[True], qc[False]
+    set_info(record, 'PASS_QC_SAMPLES', list(samples.values()).count('PASS'))
+    set_info(record, 'FAIL_QC_SAMPLES', len(samples) - list(samples.values()).count('PASS'))
+    set_info(record, 'PASS_QC_SAMPLE_NAMES', [n for n, v in samples.items() if v == 'PASS'])
+    set_info(record, 'FAIL_QC_SAMPLE_NAMES', [n for n, v in samples.items() if v != 'PASS'])
+    if len(controls) > 0:
+        set_info(record, 'PASS_QC_CONTROLS', list(controls.values()).count('PASS'))
+        set_info(record, 'FAIL_QC_CONTROLS', len(controls) - list(controls.values()).count('PASS'))
+        set_info(record, 'PASS_QC_CONTROL_NAMES', [n for n, v in controls.items() if v == 'PASS'])
+        set_info(record, 'FAIL_QC_CONTROL_NAMES', [n for n, v in controls.items() if v != 'PASS'])
+
+
+def get_ft(call):
+    """FORMAT/FT as a string ('.' when missing); FT is Number=. so pysam returns a tuple."""
+    ft = call['FT'] if 'FT' in call else None
+    if isinstance(ft, tuple):
+        ft = ','.join(v for v in ft if v is not None)
+    return '.' if ft in (None, '') else ft
+
+
+def check_pileupread(pileupread, s):
+    """True if the read is used."""
+    if pileupread.alignment.is_duplicate:
+        return False
+    if pileupread.is_del:
+        return False
+    if pileupread.is_refskip:
+        return False
+    if pileupread.query_position is None:                  # v3 also skipped query position 0 (first base)
+        return False
+    if pileupread.alignment.mapping_quality < int(s['mapq']):
+        return False
+    if pileupread.alignment.query_qualities[pileupread.query_position] < int(s['base_phred_quality']):
+        return False
+    return True
+
+
+def classify_read(read, ref, alt):
+    """The read's allele at the site: 'v' variant, 'r' reference, 'o' another base (SNV), 'x' another indel."""
+    if len(ref) == 1 and len(alt) == 1:               # SNV
+        base = read.alignment.query_sequence[read.query_position]
+        return 'r' if base == ref else 'v' if base == alt else 'o'
+    if len(ref) > 1 and len(alt) == 1:                # deletion
+        is_alt = read.indel * -1 == len(ref) - 1
+    elif len(ref) == 1 and len(alt) > 1:              # insertion
+        is_alt = read.indel == len(alt) - 1
+    else:                                             # other indel
+        is_alt = read.indel == len(alt) - len(ref)
+    return 'v' if is_alt else 'r' if read.indel == 0 else 'x'
+
+
+def count_reads(bam, record, s):
     """
-    Function to fit a GMM model with two components
-    Input: Array with VAF values
-    Return: x values
-    Return: List with probability values for all components
-    Return: List with probability values of each component
-    Return: List of the means of each component
-    Return: List of standard deviations of each component
+    (dv, dr, dx, do): reads with the variant, with the reference, with another indel at the position (indels),
+    with another base (SNVs).
+    With count_fragments, reads with the same name (the two mates, supplementary alignments) are one DNA molecule and
+    count once. A fragment whose reads disagree counts as neither variant nor reference; it still counts in dx if one
+    of its reads has another indel (OverlappingIndelInControl), else in do.
     """
-    X = np.array(X)
-    X = np.reshape(X, [len(X), 1])
+    counts = dict.fromkeys('vrxo', 0)
+    fragments = collections.defaultdict(set)
+    ref = record.ref
+    alt = record.alts[0]
+    for column in bam.pileup(record.chrom, record.pos - 1, record.pos, truncate=True, stepper='nofilter',
+                             min_base_quality=int(s['base_phred_quality'])):
+        for read in column.pileups:
+            if not check_pileupread(read, s):
+                continue
+            if s['count_fragments']:
+                fragments[read.alignment.query_name].add(classify_read(read, ref, alt))
+            else:
+                counts[classify_read(read, ref, alt)] += 1
+    for alleles in fragments.values():
+        if len(alleles) == 1:
+            counts[next(iter(alleles))] += 1
+        else:
+            counts['x' if 'x' in alleles else 'o'] += 1
+    return counts['v'], counts['r'], counts['x'], counts['o']
 
-    # ------------------------------------------------------------
-    # Learn the best-fit GMM models
-    #  Here we'll use GMM in the standard way: the fit() method
-    #  uses an Expectation-Maximization approach to find the best
-    #  mixture of Gaussians for the data
 
-    # fit models with 2 components
-    N = np.arange(int(cfg['SMuRF']['min_components']), int(cfg['SMuRF']['max_components']))
+def allele_depths(call):
+    """(variant reads, reference reads) from FORMAT/AD of the first alternative allele, or None."""
+    ad = call['AD'] if 'AD' in call else None
+    if not ad or len(ad) < 2 or ad[0] is None or ad[1] is None:
+        return None
+    return ad[1], ad[0]
 
-    models = [None for i in range(len(N))]
-    for i in range(len(N)):
-        models[i] = GaussianMixture(N[i]).fit(X)
 
-    # compute the AIC and the BIC
+def calculate_vaf(record, filters, s, normals, bams, ma=False, stats=None):
+    """
+    BAM-based VAF per sample (v3 calculate_vaf). bams: list of (AlignmentFile, read-group sample name).
+    Results are applied in VCF column order, so the output does not depend on the order of the BAMs.
+    ma (S9): reads with another allele count in the VAF denominator (allele-aware VAF), a carrier needs at least
+    max(min_alt_reads, ma_min_alt_reads) variant reads and at most ma_max_other_reads reads of another allele.
+    cell_counts_snv / cell_counts_indel = AD (default from v5): the cells' counts come from GATK's FORMAT/AD, which is made
+    after local reassembly; only the controls are counted in the BAM (their gVCF reference blocks hold no counts for
+    the allele). AD counts reads, and one fragment gives at most two, so with count_fragments and min_alt_reads = m
+    a cell with fewer than m variant reads is no carrier and one with at least 2m - 1 certainly has m fragments.
+    In between: SNVs count that cell in the BAM by fragments; indels do not (matching by length in the BAM is what
+    AD avoids), the cell is no carrier (LowAltReads). Not combined with the multi-allelic rescue (BAM counts).
+    """
+    record_vaf = {}
+    vaf_info = collections.defaultdict(lambda: collections.defaultdict(list))
+    qc = collections.defaultdict(dict)
+    absent = float(s['absent_threshold'])
+    clonal = float(s['clonal_threshold'])
+
+    counts = {}
+    control_dx = 0
+    is_indel = len(record.ref) > 1 or len(record.alts[0]) > 1
+    use_ad = s['cell_counts_indel' if is_indel else 'cell_counts_snv'] == 'AD' and not ma
+    needed = s['min_alt_reads']
+    unsure = set()                                  # AD cells that need more than AD to say if they are carriers
+    source = {}                                     # where each sample's counts come from
+    for bam, sample_name in bams:
+        if use_ad and sample_name not in normals and sample_name in record.samples:
+            depths = allele_depths(record.samples[sample_name])
+            if depths is None:
+                continue
+            bam_counted = False
+            if s['count_fragments'] and needed > 1 and needed <= depths[0] < 2 * needed - 1:
+                if is_indel:
+                    unsure.add(sample_name)
+                else:
+                    if stats is not None:
+                        stats['cell_bam_lookups'] += 1
+                    depths = count_reads(bam, record, s)[:2]
+                    bam_counted = True
+            if depths[0] + depths[1] > 0:
+                counts[sample_name] = (depths[0], depths[1], 0)
+                source[sample_name] = 'BAM' if bam_counted else 'AD'
+            continue
+        dv, dr, dx, do = count_reads(bam, record, s)
+        if sample_name in normals:
+            control_dx += dx        # reads with another indel at the position, in the control BAM(s) only
+        other = (dx + do) if ma else 0
+        if dv + dr + other > 0:
+            counts[sample_name] = (dv, dr, other)
+            source[sample_name] = 'BAM'
+    min_alt = max(s['min_alt_reads'], s['ma_min_alt_reads']) if ma else s['min_alt_reads']
+
+    for name, call in record.samples.items():
+        call['VAF'] = None
+        call['CAD'] = None
+        call['CS'] = None
+        if name not in counts:
+            continue
+        dv, dr, other = counts[name]
+        sample = name not in normals
+        depth = dv + dr + other
+        vaf = float("{0:.2f}".format(dv / float(depth)))
+        if vaf > absent and sample:
+            record_vaf[name] = vaf
+        ft = get_ft(call)
+        if float(depth) < int(s['coverage']):
+            ft = 'LowCov'
+            qc[sample][name] = 'LowCov'
+        elif sample and (0 < dv < min_alt or name in unsure):
+            ft = 'LowAltReads'                # S10: too few variant reads to count the cell as a carrier
+            qc[sample][name] = 'LowAltReads'
+        elif ma and sample and dv > 0 and other > s['ma_max_other_reads']:
+            ft = 'OtherAllele'                # S9: the carrier also shows another allele
+            qc[sample][name] = 'OtherAllele'
+        else:
+            qc[sample][name] = ft
+        call['VAF'] = vaf
+        call['CAD'] = (dr, dv)
+        call['CS'] = source[name]
+        call['FT'] = ft
+        if vaf <= absent:
+            vaf_info[sample]['ABSENT'].append(name)
+        elif vaf < clonal:
+            vaf_info[sample]['SUBCLONAL'].append(name)
+        else:
+            vaf_info[sample]['CLONAL'].append(name)
+
+    # v3 used the count of the LAST BAM given and only if the LAST VCF column was a control (S3)
+    if control_dx > 0:
+        filters.append('OverlappingIndelInControl')
+    if len(qc[False]) > 0 and list(qc[False].values()).count('PASS') == 0:
+        filters.append('AllControlsFailedQC')
+    elif list(qc[True].values()).count('PASS') == 0:
+        filters.append('AllSamplesFailedQC')
+    else:
+        set_qc_info(record, qc)
+        set_info(record, 'ABSENT_SAMPLES', len(vaf_info[True]['ABSENT']))
+        set_info(record, 'SUBCLONAL_SAMPLES', len(vaf_info[True]['SUBCLONAL']))
+        set_info(record, 'CLONAL_SAMPLES', len(vaf_info[True]['CLONAL']))
+        set_info(record, 'ABSENT_CONTROLS', len(vaf_info[False]['ABSENT']))
+        set_info(record, 'SUBCLONAL_CONTROLS', len(vaf_info[False]['SUBCLONAL']))
+        set_info(record, 'CLONAL_CONTROLS', len(vaf_info[False]['CLONAL']))
+        set_info(record, 'ABSENT_SAMPLE_NAMES', vaf_info[True]['ABSENT'])
+        set_info(record, 'SUBCLONAL_SAMPLE_NAMES', vaf_info[True]['SUBCLONAL'])
+        set_info(record, 'CLONAL_SAMPLE_NAMES', vaf_info[True]['CLONAL'])
+        set_info(record, 'ABSENT_CONTROL_NAMES', vaf_info[False]['ABSENT'])
+        set_info(record, 'SUBCLONAL_CONTROL_NAMES', vaf_info[False]['SUBCLONAL'])
+        set_info(record, 'CLONAL_CONTROL_NAMES', vaf_info[False]['CLONAL'])
+        if len(vaf_info[False]['SUBCLONAL']) > 0:
+            filters.append('ControlSubclonal')
+        elif len(vaf_info[False]['CLONAL']) > 0:
+            filters.append('ControlClonal')
+        elif len(vaf_info[True]['CLONAL']) == 0:
+            filters.append('NoClonalSample')
+    return record_vaf
+
+
+def set_filters(record, filters):
+    record.filter.clear()
+    for f in (filters or ['PASS']):
+        record.filter.add(f)
+
+
+def tmp_path(contig, suffix):
+    return os.path.join(TMP_DIR, '{}.{}'.format(contig, suffix))
+
+
+def compress_records(contig):
+    """The records (no header) of a contig's VCF as BGZF, so the parts can be joined without recompressing."""
+    with open(tmp_path(contig, 'SMuRF.vcf'), 'rb') as fin, pysam.BGZFile(tmp_path(contig, 'records.gz'), 'wb') as out:
+        for line in fin:
+            if not line.startswith(b'#'):
+                out.write(line)
+    os.remove(tmp_path(contig, 'SMuRF.vcf'))
+
+
+def parse_contig(task):
+    """
+    Worker: filter one contig into SMuRF_tmp/<contig>.SMuRF.vcf and its records, BGZF-compressed, into
+    <contig>.records.gz. Returns (contig, {sample: [VAF, ...]}, timing).
+    """
+    started = time.time()
+    stats = {'records': 0, 'bam_checked': 0, 'bam_seconds': 0.0, 'cell_bam_lookups': 0}
+    contig, vcf_path, cfg_values, cfg_filters, cmdline, normals, bam_list, blacklist = task
+    if os.environ.get('SMURF_TEST_KILL_CONTIG') == contig:         # tests only: a worker killed as by the OOM killer
+        os.kill(os.getpid(), 9)
+    s = cfg_values
+    contig_vaf = collections.defaultdict(list)
+    vcf = pysam.VariantFile(vcf_path)
+    add_header_lines(vcf.header, cfg_filters, cmdline)
+    out = pysam.VariantFile(os.path.join(TMP_DIR, '{}.SMuRF.vcf'.format(contig)), 'w', header=vcf.header)
+    bams = [(pysam.AlignmentFile(path, 'rb'), name) for path, name in bam_list]   # once per contig, not per record
+    try:
+        for record in vcf.fetch(contig):
+            stats['records'] += 1
+            filters = [f for f in record.filter.keys() if f != 'PASS']
+            if not filters:
+                filters = site_filters(record, vcf.header, s, blacklist)
+                ma = s['ma_rescue'] and is_split_multiallelic(record)
+                if not filters and sample_quality_control(record, filters, s, normals, ma):
+                    before = time.time()
+                    record_vaf = calculate_vaf(record, filters, s, normals, bams, ma, stats)
+                    stats['bam_checked'] += 1
+                    stats['bam_seconds'] += time.time() - before
+                    if ma and not filters:
+                        # S9 rule R1: rescued only with a clonal carrier that passed every per-allele check
+                        clonal = set(record.info.get('CLONAL_SAMPLE_NAMES', ()))
+                        passed = set(record.info.get('PASS_QC_SAMPLE_NAMES', ()))
+                        if clonal & passed:
+                            record.info['MA_RESCUED'] = True
+                        else:
+                            filters.append('MultiAllelic')
+                    for sample, vaf in record_vaf.items():
+                        if not filters or filters == ['NoClonalSample']:
+                            contig_vaf[sample].append(vaf)
+                set_filters(record, filters)
+            out.write(record)
+    finally:
+        for bam, _ in bams:
+            bam.close()
+        out.close()
+        vcf.close()
+    compress_records(contig)
+    stats['seconds'] = time.time() - started
+    return contig, dict(contig_vaf), stats
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# VAF plot (output only; v3 computed per-VAF responsibilities for FORMAT/PC but never matched them - see below)
+# ---------------------------------------------------------------------------------------------------------------
+def gmm(X, s):
+    import numpy as np
+    from sklearn.mixture import GaussianMixture
+    X = np.reshape(np.array(X), [len(X), 1])
+    N = np.arange(int(s['min_components']), int(s['max_components']))
+    models = [GaussianMixture(n).fit(X) for n in N]
     AIC = [m.aic(X) for m in models]
-    BIC = [m.bic(X) for m in models]
-
-    x = np.linspace(0.01, 1, 100)
-    x = x.reshape([len(x), 1])
-    M_best = models[np.argmin(AIC)]
+    x = np.linspace(0.01, 1, 100).reshape([100, 1])
+    M_best = models[int(np.argmin(AIC))]
     means = M_best.means_
-    N = M_best.n_components
-    std_devs = [ np.sqrt(  np.trace(M_best.covariances_[i])/N) for i in range(0,N) ]
-
+    n = M_best.n_components
+    std_devs = [np.sqrt(np.trace(M_best.covariances_[i]) / n) for i in range(0, n)]
     logprob = M_best.score_samples(x)
     responsibilities = M_best.predict_proba(x)
-
     p = np.exp(logprob)
     p_individual = responsibilities * p[:, np.newaxis]
+    return x, p, p_individual, means, std_devs
 
-    r = responsibilities
-    r = r[:, np.argsort([u for m in means for u in m]) ]
 
-    return( x, p, p_individual, means, std_devs, r )
+def solve(m1, m2, std1, std2):
+    """Intersection points of two normal distributions."""
+    import numpy as np
+    m1, m2, std1, std2 = (float(np.ravel(v)[0]) for v in (m1, m2, std1, std2))
+    a = 1 / (2 * std1 ** 2) - 1 / (2 * std2 ** 2)
+    b = m2 / (std2 ** 2) - m1 / (std1 ** 2)
+    c = m1 ** 2 / (2 * std1 ** 2) - m2 ** 2 / (2 * std2 ** 2) - np.log(std2 / std1)
+    return np.roots([a, b, c])
 
-def solve(m1,m2,std1,std2):
-    """
-    Function to calculate the intersection points of two distributions
-    Input: Mean of one distribution
-    Input: Mean of another distribution
-    Input: Standard deviation of a distribution
-    Input: Standard deviation of another distribution
-    Return: Intersection points
-    """
-    a = 1/(2*std1**2) - 1/(2*std2**2)
-    b = m2/(std2**2) - m1/(std1**2)
-    c = m1**2 /(2*std1**2) - m2**2 / (2*std2**2) - np.log(std2/std1)
-    return np.roots([a,b,c])
 
-def create_vaf_plot():
-    """
-    Function to plot the VAF values
-    """
-    # Open a multipage pdf file
-    with PdfPages(vcf_name+'.SMuRF.vafplot.pdf') as pdf:
+def create_vaf_plot(vaf_dict, s, vcf_name):
+    import matplotlib
+    matplotlib.use('pdf')
+    import matplotlib.pyplot as plt
+    import numpy as np
+    from matplotlib.backends.backend_pdf import PdfPages
+    with PdfPages(vcf_name + '.SMuRF.vafplot.pdf') as pdf:
         for sample in vaf_dict:
-            if ( len(vaf_dict[sample]) <= 1):
+            if len(vaf_dict[sample]) <= 1:
                 continue
-            plt.figure(figsize=(30,10))
-
-            x, p, p_individual, means, std_devs, respons = gmm( vaf_dict[sample] )
-
-            for idx in range(0,len(x)):
-                x_vaf = '{0:.2f}'.format(x[idx][0])
-                responsibilities_dict[sample][x_vaf] = respons[idx].tolist()
-
-            ax0 = plt.subplot(1,2,1)
-            ax0.hist(vaf_dict[sample],bins=50)
-
-            ax1 = plt.subplot(1,2,2)
-            ax1.plot(x, p_individual, '--k', color='lightgray',linewidth=0.5)
+            plt.figure(figsize=(30, 10))
+            x, p, p_individual, means, std_devs = gmm(vaf_dict[sample], s)
+            ax0 = plt.subplot(1, 2, 1)
+            ax0.hist(vaf_dict[sample], bins=50)
+            ax1 = plt.subplot(1, 2, 2)
+            ax1.plot(x, p_individual, '--', color='lightgray', linewidth=0.5)
             ax1.plot(x, p, '-k')
             ax1.axvline(x=0.5)
             ax1.axvline(x=0.3)
+            means = np.ravel(means)
+            if len(means) > 1:
+                for r in solve(means[0], means[1], std_devs[0], std_devs[1]):
+                    if np.isreal(r) and 0.0 < np.real(r) <= 1.0:
+                        means = np.append(means, np.real(r))
             mu = []
-
-            # Calculate the intersection points between the distributions
-            result = solve(means[0],means[1], std_devs[0], std_devs[1])
-            for r in result:
-                if r > 0.0 and r <= 1.0:
-                    # ax1.axvline(x=r,linestyle='dashed',color='lightgray',linewidth=0.5)
-                    means = np.append(means,r)
-
-
-            # Plot lines at the mean of each distribution
             for m in means:
-                mu.append(str(("{0:.2f}".format(float(m)))))
-                ax1.axvline(x=m,linestyle='dashed',color='lightgray',linewidth=0.5)
-
-            # Plot formatting
+                mu.append("{0:.2f}".format(float(m)))
+                ax1.axvline(x=m, linestyle='dashed', color='lightgray', linewidth=0.5)
             plt.title(sample)
-            # plt.xlabel('VAF')
             plt.ylabel('p(VAF)')
-
-            # Set second x axis for the means of each component
             ax2 = ax1.twiny()
             ax2.xaxis.set_tick_params(length=15)
             ax2.set_xticks(means)
@@ -492,354 +843,168 @@ def create_vaf_plot():
             ax2.xaxis.set_ticks_position('bottom')
             ax2.xaxis.set_label_position('bottom')
             ax2.set_xlim(ax1.get_xlim())
-
             pdf.savefig()
             plt.close()
 
-def sample_quality_control( record ):
+
+# ---------------------------------------------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------------------------------------------
+def merge_tmp_vcfs(contigs, vcf_name, header):
     """
-    Function to check if the sample pass the quality control.
-    Input: VCF record object
-    Return: True of False if all samples or controls failed the quality control
+    <vcf_name>.SMuRF.vcf.gz + .tbi: the header, then the per-contig records in header contig order. BGZF files can be
+    concatenated; the empty end-of-file block of every part but the last is left out.
     """
-    qc = collections.defaultdict(dict)
-    noSampleEvidence = 0
-    controlEvidence = False
-    indel = False
-    check = True
+    out_path = vcf_name + '.SMuRF.vcf.gz'
+    header_path = os.path.join(TMP_DIR, 'header.gz')
+    with pysam.BGZFile(header_path, 'wb') as fh:
+        fh.write(header.encode('utf-8'))
+    parts = [header_path] + [tmp_path(contig, 'records.gz') for contig in contigs]
+    with open(out_path, 'wb') as out:
+        for part in parts:
+            with open(part, 'rb') as fh:
+                shutil.copyfileobj(fh, out, 1 << 24)
+            out.seek(-len(BGZF_EOF), os.SEEK_END)
+            out.truncate()
+        out.write(BGZF_EOF)
+    pysam.tabix_index(out_path, preset='vcf', force=True)
+    return out_path
 
-    # Check if variant is an indel
-    if (len(record.REF) > 1 or len(record.ALT[0]) > 1):
-        indel = True
 
-    for call in (record.samples):
-        sample = True
-        update_call_data(call, ['FT'], [None], vcf_reader)
+def write_filtered(all_vcf, vcf_name):
+    """PASS records, with the FORMAT/PC header line of v3 (v3 never filled PC: its VAF lookup never matched)."""
+    with pysam.VariantFile(all_vcf) as vcf:
+        vcf.header.formats.add('PC', '.', 'Float', 'Probability of each component')
+        with pysam.VariantFile(vcf_name + '.SMuRF.filtered.vcf', 'w', header=vcf.header) as out:
+            for record in vcf:
+                if list(record.filter.keys()) == ['PASS']:
+                    out.write(record)
 
-        # Check is the sample is in the control list
-        if call.sample in args.normal:
-            sample = False
-        # QC fails if there is no genotype
-        if call['GT'] == './.' or call['GT'] == '.|.':
-            qc[sample][call.sample] = 'NoGenoType'
-        # QC fails if the coverage is too low
-        elif (call['DP'] == None or call['DP'] < int(cfg['SMuRF']['coverage'])):
-            qc[sample][call.sample] = 'LowCov'
-        elif sample:
-            # If sample is homozygous reference
-            if call['GT'] == '0/0' or call['GT'] == '0|0':
-                noSampleEvidence += 1
-                if indel and (not call['GQ'] or call['GQ'] < int(cfg['SMuRF']['indel_gq_homref'])):
-                    qc[sample][call.sample] = 'LowGQ'
-                elif not indel and (not call['GQ'] or call['GQ'] < int(cfg['SMuRF']['sample_gq_homref'])):
-                    qc[sample][call.sample] = 'LowGQ'
-                else:
-                    qc[sample][call.sample] = 'PASS'
-            # Check QC for homozygous variant
-            elif call['GT'] == '1/1' or call['GT'] == '1|1':
-                if indel and (not call['GQ'] or call['GQ'] < int(cfg['SMuRF']['indel_gq_homozygous'])):
-                    qc[sample][call.sample] = 'LowGQ'
-                elif not indel and (not call['GQ'] or call['GQ'] < int(cfg['SMuRF']['sample_gq_homozygous'])):
-                    qc[sample][call.sample] = 'LowGQ'
-                else:
-                    qc[sample][call.sample] = 'PASS'
-            elif call['GT'] == '0/1' or call['GT'] == '0|1':
-                if indel and (not call['GQ'] or call['GQ'] < int(cfg['SMuRF']['indel_gq_heterozygous'])):
-                    qc[sample][call.sample] = 'LowGQ'
-                elif not indel and (not call['GQ'] or call['GQ'] < int(cfg['SMuRF']['sample_gq_heterozygous'])):
-                    qc[sample][call.sample] = 'LowGQ'
-                else:
-                    qc[sample][call.sample] = 'PASS'
-        else:
-            # If variant is also found in a control
-            if call['GT'] == '0/1' or call['GT'] == '0|1':
-                controlEvidence = True
-                if indel and (not call['GQ'] or call['GQ'] < int(cfg['SMuRF']['indel_gq_heterozygous'])):
-                    qc[sample][call.sample] = 'LowGQ'
-                elif not indel and (not call['GQ'] or call['GQ'] < int(cfg['SMuRF']['control_gq_heterozygous'])):
-                    qc[sample][call.sample] = 'LowGQ'
-                else:
-                    qc[sample][call.sample] = 'isVariant'
-            elif call['GT'] == '1/1' or call['GT'] == '1|1':
-                controlEvidence = True
-                if indel and (not call['GQ'] or call['GQ'] < int(cfg['SMuRF']['indel_gq_homozygous'])):
-                    qc[sample][call.sample] = 'LowGQ'
-                elif not indel and (not call['GQ'] or call['GQ'] < int(cfg['SMuRF']['control_gq_homozygous'])):
-                    qc[sample][call.sample] = 'LowGQ'
-                else:
-                    qc[sample][call.sample] = 'isVariant'
-            elif call['GT'] == '0/0' or call['GT'] == '0|0':
-                if indel and (not call['GQ'] or call['GQ'] < int(cfg['SMuRF']['indel_gq_homref'])):
-                    qc[sample][call.sample] = 'LowGQ'
-                elif not indel and (not call['GQ'] or call['GQ'] < int(cfg['SMuRF']['control_gq_homref'])):
-                    qc[sample][call.sample] = 'LowGQ'
-                else:
-                    qc[sample][call.sample] = 'PASS'
-        if call.sample in qc[sample]:
-            update_call_data(call,['FT'],[qc[sample][call.sample]], vcf_reader)
-    format_list = list(vcf_reader.formats.keys())
-    format_list.remove('GT')
-    format_list.insert(0,'GT')
-    # Add VAF information to the format field of each sample
-    record.FORMAT = ":".join(format_list)
-    # Flag variant if it is found in one of the controls
-    if controlEvidence:
-        record.FILTER.append('ControlEvidence')
-        check = False
-    # Flag variant if it is not found in one of the samples
-    elif len(qc[True]) == noSampleEvidence :
-        record.FILTER.append('NoSampleEvidence')
-        check = False
-    elif len(qc[False].keys()) > 0 and list(qc[False].values()).count('PASS') == 0:
-        record.FILTER.append('AllControlsFailedQC')
-        check = False
-    elif list(qc[True].values()).count('PASS') == 0:
-        record.FILTER.append('AllSamplesFailedQC')
-        check = False
-    else:
-        record.INFO['PASS_QC_SAMPLES'] = list(qc[True].values()).count('PASS')
-        record.INFO['FAIL_QC_SAMPLES'] = len(qc[True])-list(qc[True].values()).count('PASS')
-        record.INFO['PASS_QC_SAMPLE_NAMES'] = list(np.array(list(qc[True].keys()))[list(np.where(np.array(list(qc[True].values())) == 'PASS')[0])])
-        record.INFO['FAIL_QC_SAMPLE_NAMES'] = list(np.array(list(qc[True].keys()))[list(np.where(np.array(list(qc[True].values())) != 'PASS')[0])])
-        if ( len(qc[False].keys()) > 0 ):
-            record.INFO['PASS_QC_CONTROLS'] = list(qc[False].values()).count('PASS')
-            record.INFO['FAIL_QC_CONTROLS'] = len(qc[False])- list(qc[False].values()).count('PASS')
-            record.INFO['PASS_QC_CONTROL_NAMES'] = list(np.array(list(qc[False].keys()))[list(np.where(np.array(list(qc[False].values())) == 'PASS')[0])])
-            record.INFO['FAIL_QC_CONTROL_NAMES'] = list(np.array(list(qc[False].keys()))[list(np.where(np.array(list(qc[False].values())) != 'PASS')[0])])
 
-    return( check )
-
-def calculate_vaf( record ):
+def write_sample_vcfs(filtered_vcf, vcf_name, samples):
     """
-    Function to calculate the VAF in the bam files
-    Input: VCF record object
-    Return: A tuple with VAF of each sample
+    Per-sample VCFs (replaces scripts/split_in_single_sample_vcfs.sh): a record goes to a sample's file if the
+    sample is in both CLONAL_SAMPLE_NAMES and PASS_QC_SAMPLE_NAMES - exact names (the script's regex also matched a
+    name inside a longer name ending in it, e.g. Cell1 in PTA_Cell1).
     """
-    record_vaf = {}
-    vaf_info = collections.defaultdict(lambda: collections.defaultdict(list))
-    qc = collections.defaultdict(dict)
-    sample = "UNKNOWN"
+    outs = {}
+    with open(filtered_vcf) as fh:
+        meta = []
+        for line in fh:
+            if line.startswith('##'):
+                meta.append(line)
+                continue
+            cols = line.rstrip('\n').split('\t')
+            if line.startswith('#CHROM'):
+                index = {name: i for i, name in enumerate(cols) if i >= 9}
+                for sample in samples:
+                    out = open('{}_{}.SMuRF.filtered.vcf'.format(vcf_name, sample), 'w')
+                    out.writelines(meta)
+                    out.write('\t'.join(cols[:9] + [sample]) + '\n')
+                    outs[sample] = out
+                continue
+            info = dict(item.partition('=')[::2] for item in cols[7].split(';'))
+            clonal = set(info.get('CLONAL_SAMPLE_NAMES', '').split(','))
+            passed = set(info.get('PASS_QC_SAMPLE_NAMES', '').split(','))
+            for sample in samples:
+                if sample in clonal and sample in passed:
+                    outs[sample].write('\t'.join(cols[:9] + [cols[index[sample]]]) + '\n')
+    for out in outs.values():
+        out.close()
 
-    for call in (record.samples):
-        # Add empty VAF and CAD tag to the record
-        update_call_data(call, ['VAF','CAD'], [None, None], vcf_reader)
-    for bam in args.bam:
-        F=pysam.AlignmentFile(bam,'rb')
-        if bam not in bam_sample_names:
-            sample_name = get_sample_name(F)
-            bam_sample_names[bam] = sample_name
-        else:
-            sample_name = bam_sample_names[bam]
-        dv = 0
-        dr = 0
-        dx = 0
-        vaf = 0.0
-        # Loop through each reads that is overlapping the position of the variant
-        for pileupcolumn in F.pileup(record.CHROM, int(record.POS)-1, int(record.POS), truncate=True, stepper='nofilter',min_base_quality=int(cfg['SMuRF']['base_phred_quality'])):
-            for pileupread in pileupcolumn.pileups:
-                # QC the read
-                if ( check_pileupread( pileupread) ):
-                    alt = record.ALT[0]
-                    # If variant is a SNV
-                    if (len(record.REF) == 1 and len(alt) == 1):
-                        # Read has the reference
-                        if pileupread.alignment.query_sequence[pileupread.query_position] == record.REF:
-                            dr+=1
-                        # Read has the variant
-                        elif pileupread.alignment.query_sequence[pileupread.query_position] == alt:
-                            dv+=1
-                    # If variant is deletion
-                    elif (len(record.REF) > 1 and len(alt) == 1):
-                        # Read has the deletion
-                        if ( pileupread.indel*-1 == len(record.REF)-1 ):
-                            dv+=1
-                        # Read has no deletion
-                        elif pileupread.indel == 0:
-                            dr+=1
-                        else:
-                            dx+=1
-                    # If variant is an insertion
-                    elif ( len(record.REF) == 1 and len(alt) > 1 ):
-                        # Read has the insertion
-                        if ( pileupread.indel == len(alt)-1 ):
-                            dv+=1
-                        # Read has no insertion
-                        elif pileupread.indel == 0:
-                            dr+=1
-                        else:
-                            dx+=1
-                    # If variant is an INDEL
-                    else:
-                        # Read has the INDEL
-                        if ( pileupread.indel == (len(alt)-len(record.REF)) ):
-                            dv+=1
-                        # Read has no INDEL
-                        elif pileupread.indel == 0:
-                            dr+=1
-                        else:
-                            dx+=1
-        # Calculate the VAF
-        try:
-            vaf = float("{0:.2f}".format(dv/float(dv+dr)))
-        except ZeroDivisionError:
-            continue
-        # Loop through each sample in the vcf file
-        for call in (record.samples):
-            sample = True
-            if call.sample in args.normal:
-                sample = False
-            # Check if the sample name in the vcf file is the same as a sample name in the bam file
-            if call.sample == sample_name:
-                # Add the VAF and sample name to the output tuple
-                if vaf > float(cfg['SMuRF']['absent_threshold']) and call.sample not in args.normal:
-                    record_vaf[call.sample] = vaf
-                # Update the format field for this sample
-                ft = call['FT']
-                if float(dv+dr) < int(cfg['SMuRF']['coverage']):
-            	     ft = 'LowCov'
-            	     qc[sample][call.sample] = 'LowCov'
-                else:
-                    qc[sample][call.sample] = call['FT']
-                update_call_data(call, ['VAF','CAD','FT'], [vaf, [dr, dv], ft], vcf_reader)
 
-                # Set absent, subclonal or clonal based on the VAF and threshold
-                if vaf <= float(cfg['SMuRF']['absent_threshold']):
-                    vaf_info[sample]['ABSENT'].append(call.sample)
-                elif vaf < float(cfg['SMuRF']['clonal_threshold']):
-                    vaf_info[sample]['SUBCLONAL'].append(call.sample)
-                else:
-                    vaf_info[sample]['CLONAL'].append(call.sample)
+def run_tasks(pool, tasks, poll=2.0):
+    """parse_contig over the tasks with an mp.Pool, results as they finish. mp.Pool replaces a worker that dies (killed
+    when out of memory, a segfault) and waits for its result forever; so the workers are watched while waiting: if one
+    dies, the run stops - exit 137 if it was killed with SIGKILL (the out-of-memory killer; lets a scheduler retry with
+    more memory), 1 otherwise. An exception inside a worker is raised here as before."""
+    workers = {}
+    results = pool.imap_unordered(parse_contig, tasks)
+    for _ in range(len(tasks)):
+        while True:
+            for process in list(pool._pool):        # the pool's worker processes (replacements included)
+                workers.setdefault(process.pid, process)
+            try:
+                item = results.next(timeout=poll)
+                break
+            except mp.TimeoutError:
+                died = sorted({p.exitcode for p in workers.values() if p.exitcode not in (None, 0)})
+                if died:
+                    killed = -9 in died
+                    print('SMuRF: a worker process died{} (exit codes {}); stopping'.format(
+                        ' (killed with SIGKILL, usually out of memory)' if killed else '', died), file=sys.stderr)
+                    sys.exit(137 if killed else 1)
+        yield item
 
-    format_list = list(vcf_reader.formats.keys())
-    format_list.remove('GT')
-    format_list.insert(0,'GT')
-    # Add VAF information to the format field of each sample
-    record.FORMAT = ":".join(format_list)
-    if not sample and dx > 0:
-        record.FILTER.append('OverlappingIndelInControl')
-    # Add QC information to the INFO field
-    if len(qc[False].keys()) > 0 and list(qc[False].values()).count('PASS') == 0:
-        record.FILTER.append('AllControlsFailedQC')
-        check = False
-    elif list(qc[True].values()).count('PASS') == 0:
-        record.FILTER.append('AllSamplesFailedQC')
-        check = False
-    else:
-        record.INFO['PASS_QC_SAMPLES'] = list(qc[True].values()).count('PASS')
-        record.INFO['FAIL_QC_SAMPLES'] = len(qc[True])-list(qc[True].values()).count('PASS')
-        record.INFO['PASS_QC_SAMPLE_NAMES'] = list(np.array(list(qc[True].keys()))[list(np.where(np.array(list(qc[True].values())) == 'PASS')[0])])
-        record.INFO['FAIL_QC_SAMPLE_NAMES'] = list(np.array(list(qc[True].keys()))[list(np.where(np.array(list(qc[True].values())) != 'PASS')[0])])
-        if ( len(qc[False].keys()) > 0 ):
-            record.INFO['PASS_QC_CONTROLS'] = list(qc[False].values()).count('PASS')
-            record.INFO['FAIL_QC_CONTROLS'] = len(qc[False])- list(qc[False].values()).count('PASS')
-            record.INFO['PASS_QC_CONTROL_NAMES'] = list(np.array(list(qc[False].keys()))[list(np.where(np.array(list(qc[False].values())) == 'PASS')[0])])
-            record.INFO['FAIL_QC_CONTROL_NAMES'] = list(np.array(list(qc[False].keys()))[list(np.where(np.array(list(qc[False].values())) != 'PASS')[0])])
 
-        # Add clonal information to the INFO field
-        record.INFO['ABSENT_SAMPLES'] = len(vaf_info[True]['ABSENT'])
-        record.INFO['SUBCLONAL_SAMPLES'] = len(vaf_info[True]['SUBCLONAL'])
-        record.INFO['CLONAL_SAMPLES'] = len(vaf_info[True]['CLONAL'])
-        record.INFO['ABSENT_CONTROLS'] = len(vaf_info[False]['ABSENT'])
-        record.INFO['SUBCLONAL_CONTROLS'] = len(vaf_info[False]['SUBCLONAL'])
-        record.INFO['CLONAL_CONTROLS'] = len(vaf_info[False]['CLONAL'])
+def main(argv=None):
+    args = parse_args(argv)
+    cfg = read_config(args.config)
+    write_config(cfg, 'SMuRF_config.ini')
+    vcf_name = os.path.basename(args.input).replace(".vcf.gz", "")
+    os.makedirs(TMP_DIR, exist_ok=True)
 
-        record.INFO['ABSENT_SAMPLE_NAMES'] = vaf_info[True]['ABSENT']
-        record.INFO['SUBCLONAL_SAMPLE_NAMES'] = vaf_info[True]['SUBCLONAL']
-        record.INFO['CLONAL_SAMPLE_NAMES'] = vaf_info[True]['CLONAL']
-        record.INFO['ABSENT_CONTROL_NAMES'] = vaf_info[False]['ABSENT']
-        record.INFO['SUBCLONAL_CONTROL_NAMES'] = vaf_info[False]['SUBCLONAL']
-        record.INFO['CLONAL_CONTROL_NAMES'] = vaf_info[False]['CLONAL']
+    vcf_path = prepare_input(args.input)
+    with pysam.VariantFile(vcf_path) as vcf:
+        n_samples = len(vcf.header.samples)
+        has_ad = 'AD' in vcf.header.formats
+    s = config_values(cfg, n_samples)
+    ad_kinds = [kind for kind in ('snv', 'indel') if s['cell_counts_' + kind] == 'AD']
+    if ad_kinds and not has_ad:
+        sys.exit('SMuRF: cell_counts_{} = AD, but the VCF header declares no FORMAT/AD: no cell could be counted. '
+                 'Set cell_counts_snv / cell_counts_indel = BAM in the config to count the reads in the BAMs.'
+                 .format(' / cell_counts_'.join(ad_kinds)))
+    blacklist = create_blacklist(args.blacklist or s['blacklist'])
+    bam_list = [(bam, get_sample_name(bam)) for bam in args.bam]
+    cmdline = get_command_line(args)
+    # only the contigs with records (a hg38 header has thousands), in header order
+    with pysam.TabixFile(vcf_path) as index:
+        with_records = set(index.contigs)
+    with pysam.VariantFile(vcf_path) as vcf:
+        contigs = [(name, contig.length or 0) for name, contig in vcf.header.contigs.items() if name in with_records]
+    by_size = [name for name, _ in sorted(contigs, key=lambda c: c[1], reverse=True)]
 
-        # Flag variant if it is found subclonal in a control
-        if len(vaf_info[False]['SUBCLONAL']) > 0:
-            record.FILTER.append('ControlSubclonal')
-        # Flag variant if it is found clonal in a control
-        elif len(vaf_info[False]['CLONAL']) > 0:
-            record.FILTER.append('ControlClonal')
-        # Flag variant if it is not found clonal in one of the samples
-        elif len(vaf_info[True]['CLONAL']) == 0:
-            record.FILTER.append('NoClonalSample')
+    cfg_filters = {'SMuRF': {k: s[k] for k in ('mq', 'qual_min', 'coverage', 'min_alt_reads', 'known_variant_desc',
+                                               'ma_rescue', 'ma_min_alt_reads', 'ma_max_other_reads',
+                                               'count_fragments', 'cell_counts_snv', 'cell_counts_indel')}}
+    # each task gets only its own contig's blacklist positions
+    tasks = [(contig, vcf_path, s, cfg_filters, cmdline, args.normal, bam_list,
+              {key: blacklist[key] for key in [normalise_chrom(contig)] if key in blacklist}) for contig in by_size]
+    vaf_dict = collections.defaultdict(list)
+    # A failing worker stops the run (v3 could hang or silently miss a contig): an exception raises here, and a worker
+    # that dies (killed when out of memory, a segfault) is noticed by run_tasks (mp.Pool alone would wait forever).
+    with mp.Pool(processes=max(1, int(args.threads))) as pool:
+        started = time.time()
+        totals = collections.Counter()
+        for contig, contig_vaf, stats in run_tasks(pool, tasks):
+            totals.update(stats)
+            print('SMuRF timing: contig {} records {} bam_checked {} seconds {:.0f} bam_seconds {:.0f}'.format(
+                contig, stats['records'], stats['bam_checked'], stats['seconds'], stats['bam_seconds']),
+                file=sys.stderr)
+            for sample, vafs in contig_vaf.items():
+                vaf_dict[sample].extend(vafs)
 
-    return( record_vaf )
+    print('SMuRF timing: all contigs records {} bam_checked {} worker_seconds {:.0f} bam_seconds {:.0f} '
+          'wall_seconds {:.0f} cell_bam_lookups {}'.format(totals['records'], totals['bam_checked'],
+                                                       totals['seconds'], totals['bam_seconds'],
+                                                       time.time() - started, totals['cell_bam_lookups']),
+          file=sys.stderr)
 
-def create_blacklist():
-    """
-    Function to fill the blacklist dictionary
-    """
-    # global blacklist
-    # Loop through every blacklist file given on the command line
-    blacklists = []
-    for bl_vcf in cfg['SMuRF']['blacklist'].split(","):
-        blacklist_single = pd.read_csv(bl_vcf,
-                                           sep="\t",
-                                           comment="#",
-                                           header=None,
-                                           names=["chr", "loc"],
-                                           usecols=["chr", "loc"],
-                                           dtype={0: "str", 1: "int"})
-        if bl_vcf.endswith(".bed"):
-            blacklist_single["loc"] += 1 #Bed files are 0-based and are converted to 1-based.
-        elif not bl_vcf.endswith(".vcf"):
-            warnings.warn("""The blacklist: {0} is not a .vcf or .bed file. Continuing with the following assumptions:\n
-                          Column 1: Chromosome\n
-                          Column 2: 1-based position\n
-                          Header/Comments: #""".format(bl_vcf))
+    started = time.time()
+    create_vaf_plot(vaf_dict, s, vcf_name)
+    with pysam.VariantFile(vcf_path) as vcf:
+        add_header_lines(vcf.header, cfg_filters, cmdline)
+        header = str(vcf.header)
+    all_vcf = merge_tmp_vcfs([name for name, _ in contigs], vcf_name, header)
+    write_filtered(all_vcf, vcf_name)
+    if args.split_samples:
+        with pysam.VariantFile(all_vcf) as vcf:
+            samples = [name for name in vcf.header.samples if name not in args.normal]
+        write_sample_vcfs(vcf_name + '.SMuRF.filtered.vcf', vcf_name, samples)
+    shutil.rmtree(TMP_DIR)
+    print('SMuRF timing: plot, merge and per-sample files {:.0f} seconds'.format(time.time() - started),
+          file=sys.stderr)
 
-        blacklists.append(blacklist_single)
-
-    blacklist = pd.concat(blacklists)
-    blacklist["chr"] = blacklist["chr"].str.lower().str.replace("chr|chrom", "")
-    blacklist = {k: g["loc"].tolist() for k, g in blacklist.groupby("chr")}
-
-    return( blacklist )
-
-def merge_tmp_vcfs():
-    """
-    Function to merge all the tmp contig vcf files
-    """
-    start = time.time()
-    header = False
-    # Loop through all chromomsomes
-    for contig in contig_dict.keys():
-        if not os.path.exists('SMuRF_tmp/{}.SMuRF.vcf'.format(contig)):
-            continue
-        if not header:
-            os.system('cat SMuRF_tmp/{}.SMuRF.vcf > {}.SMuRF.vcf'.format(contig, vcf_name))
-            header = True
-        else:
-            os.system('grep -v \'^#\' SMuRF_tmp/{}.SMuRF.vcf >> {}.SMuRF.vcf'.format(contig, vcf_name))
-    os.system("grep -P '^#|\s+PASS\s+' "+vcf_name+".SMuRF.vcf > SMuRF_tmp/filter.vcf")
-
-def add_responsibilities():
-    with open('SMuRF_tmp/filter.vcf', 'r', encoding='utf-8') as vcf_file:
-        vcf_reader = pyvcf.Reader(vcf_file)
-    #vcf_reader = pyvcf.Reader(filename="SMuRF_tmp/filter.vcf", encoding='utf-8')
-        vcf_reader.formats['PC'] = pyvcf.parser._Format('PC',None,'Float','Probability of each component')
-
-        vcf_writer =  pyvcf.Writer(open(vcf_name+'.SMuRF.filtered.vcf','w', encoding='utf-8'), vcf_reader)
-
-        for record in vcf_reader:
-            for call in (record.samples):
-                vaf = call['VAF']
-                sample = call.sample
-                if vaf != None and vaf > float(cfg['SMuRF']['absent_threshold']) and vaf in responsibilities_dict[sample]:
-                    vaf = '{0:.2f}'.format(vaf)
-                    update_call_data(call, ['PC'], [responsibilities_dict[sample][str(vaf)]], vcf_reader)
-                else:
-                    update_call_data(call, ['PC'], [None], vcf_reader)
-            format_list = list(vcf_reader.formats.keys())
-            format_list.remove('GT')
-            format_list.insert(0,'GT')
-            # Add VAF information to the format field of each sample
-            record.FORMAT = ":".join(format_list)
-            vcf_writer.write_record(record)
-    # os.system("rm -rf SMuRF_tmp/*")
-    time.sleep(10)
-    os.system("rm -rf SMuRF_tmp")
 
 if __name__ == "__main__":
-    #get_command_line()
     main()
-    create_vaf_plot()
-    merge_tmp_vcfs()
-    add_responsibilities()
