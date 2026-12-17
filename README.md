@@ -1,61 +1,82 @@
-![Alt text](https://github.com/ToolsVanBox/SMuRF/blob/master/SMuRF2.png)
+![SMuRF](SMuRF2.png)
 
-Somatic Mutations Rechecker and Filtering
+# SMuRF - Somatic Mutation Rechecker and Filtering
 
-# How to run
+SMuRF re-checks the variants of a multi-sample VCF (cells or clones of one individual plus one or more control samples)
+in the BAM files and keeps the candidates that look somatic: present in at least one sample, absent from the controls.
+It is the candidate-selection step of [PTATO](https://github.com/ToolsVanBox/PTATO_2). Current version: **v5.0.0**
+(Python 3.13, pysam).
 
-## Input
-The vcf file must be zipped by bgzip and indexed by tabix
-```
-> /hpc/local/CentOS7/pmc_vanboxtel/bin/samtools-bcftools-htslib-1.0_x64-linux/bin/bgzip /path/to/<file.vcf>
-```
-```
-/hpc/local/CentOS7/pmc_vanboxtel/bin/samtools-bcftools-htslib-1.0_x64-linux/bin/tabix /path/to/<file.vcf.gz>
-```
+**What it checks**
+- **Per site (FILTER):** QUAL (fixed `qual`, or `qual_ref - 10 x log10(N samples)`), MQ, blacklist positions,
+  multi-allelic records, optionally known population variants (`KnownVariant`); evidence in a control (`ControlEvidence`,
+  `ControlClonal`, `ControlSubclonal`; for indels also `OverlappingIndelInControl`, `FlankingControlEvidence`); no sample
+  that carries it clonally (`NoClonalSample`).
+- **Per sample (FORMAT/FT):** genotype quality (`LowGQ`, separate thresholds for indels and for controls), depth
+  (`LowCov`), variant read or fragment count (`LowAltReads`), genotype (`NoGenoType`, `isRef`, `isVariant`).
+- **Read counts:** the cells' counts come from GATK's `FORMAT/AD` (default since v5) or from SMuRF's own count in the
+  BAM; the controls are always counted in the BAM. `FORMAT/CAD`, `VAF` and `CS` record the counts used and their source.
+- **Clonality:** a sample is clonal at `VAF >= clonal_threshold`; the INFO fields `CLONAL_SAMPLES`,
+  `PASS_QC_SAMPLE_NAMES`, ... list the samples per class.
 
-## Virtual environment
+# Install
 
-### Create new venv
-If you need to create a new virtual environment
-```
-> virtualenv venv_3.6 -p /hpc/local/CentOS7/common/lang/python/3.6.1/bin/python
-```
+The input VCF must be bgzipped and tabix-indexed, and the BAMs indexed. The BAM read-group sample names (`SM`) must
+match the VCF sample names.
 
-### Load venv
-Before you run SMuRF, you need load the virtual environment
-```
-> . /hpc/pmc_vanboxtel/tools/SMuRF/venv_3.6/bin/activate
-```
-
-### Install python modules
-If you created a new virtual environment, install the required modules
-```
-> pip install -r requirements.txt
+**Docker image** (the image has no ENTRYPOINT; call the script):
+```bash
+docker run --rm -v "$PWD":/data -w /data vanboxtelbioinformatics/smurf:5.0.0 python /smurf/SMuRF.py --version
 ```
 
-## Run SMuRF
-Run SMuRF
+**Singularity / Apptainer** (HPC): pull the Docker image, or build from this repository (the build runs the tests):
+```bash
+singularity pull smurf_5.0.0.sif docker://vanboxtelbioinformatics/smurf:5.0.0
+singularity build --fakeroot smurf_5.0.0.sif smurf.def
 ```
-> python /hpc/pmc_vanboxtel/tools/SMuRF/SMuRF.py -i /path/to/<file.vcf.gz> -b /path/to/*.bam -n <NAME_OF_NORMAL> -c <CONFIG_FILE>
 
+**Without a container** (Python 3.13):
+```bash
+python3.13 -m venv venv && . venv/bin/activate
+pip install -r requirements.txt
 ```
 
-## Example job and helper scripts
-`scripts/qsub_example_script.sh` is an example SGE job for v5; `scripts/split_mutation_type.sh` splits a VCF into SNVs
-and indels. The v3-era wrapper (`SMuRF_pipeline.sh`) and helper scripts (driver filter, VAF plot, merging, re-annotation,
-VCFs for trees) are in `legacy/`: they need PyVCF and v3 output and do **not** work with v5 (`legacy/README.md`).
+# Run
 
-## Known issues
+```bash
+python SMuRF.py -i <input.vcf.gz> -b <sample1.bam> -b <sample2.bam> ... -n <control sample> -c <config.ini> -t 8
+```
 
-### UnicodedDecodeError
-Check the encoding of your file
-```
-file -bi [FILE]
-```
-Convert your vcf file to requested character encoding
-```
-> iconv -f iso-8859-1 -t utf8 [FILE] > [OUTPUT]
-```
+| Option | Meaning |
+|---|---|
+| `-i, --input` | bgzipped, tabix-indexed multi-sample VCF (GATK HaplotypeCaller; `FORMAT/AD` needed with the default `cell_counts_* = AD`) |
+| `-b, --bam` | BAM of every sample in the VCF, cells and controls (repeat `-b`, or several files after one `-b`) |
+| `-n, --normal` | sample name of a control; repeat for several controls |
+| `-c, --config` | ini file (default `config_30cov.ini` next to SMuRF.py); see [Configuration files](#configuration-files) |
+| `-t, --threads` | number of worker processes (default 8) |
+| `--blacklist` | blacklist file(s), `.bed` or `.vcf`, comma separated; overrides `blacklist` in the ini |
+| `-s, --split_samples` | also write one PASS VCF per non-control sample |
+| `-v, --version` | print the version |
+
+**Output** (in the working directory):
+
+| File | Content |
+|---|---|
+| `<input>.SMuRF.vcf.gz` + `.tbi` | every record, with SMuRF's FILTER, INFO and FORMAT fields |
+| `<input>.SMuRF.filtered.vcf` | PASS records only |
+| `<input>_<sample>.SMuRF.filtered.vcf` | with `--split_samples`: PASS records where the sample is clonal and passed QC |
+| `<input>.SMuRF.vafplot.pdf` | VAF distribution per sample (Gaussian mixture fit) |
+| `SMuRF_config.ini` | the settings used |
+
+The VCF header records the version, command and main settings (`##SMuRFVersion`, `##SMuRFCmd`, `##SMuRFQualMin`,
+`##SMuRFCellCounts`, `##SMuRFCountUnit`). Timing per contig goes to stderr (`SMuRF timing:`). A worker killed for lack
+of memory stops the run with exit status 137, so a scheduler can retry with more memory.
+
+`scripts/qsub_example_script.sh` is an example SGE job; `scripts/split_mutation_type.sh` splits a VCF into SNVs and
+indels. The v3-era wrapper (`SMuRF_pipeline.sh`), helper scripts and the old `SMuRF_OLD.py` are in `legacy/`: they need
+PyVCF and v3 output and do **not** work with v5 (`legacy/README.md`).
+
+**Tests:** `pip install pytest && python -m pytest -q tests` (details and the real-data checks: `tests/README.md`).
 
 ## Configuration files
 
@@ -65,6 +86,14 @@ Convert your vcf file to requested character encoding
 | `config_15cov.ini` | 15x PTA; `[SMuRF]` has the values of PTATO's `assets/thresholds.ini` (keep them in step) |
 
 PTATO passes its own `thresholds.ini` with `-c`. The number of worker processes is `-t`; `threads` in an ini is not read.
+
+## Known issues
+
+### UnicodeDecodeError
+Check the encoding of the VCF with `file -bi <file>` and convert it if needed:
+`iconv -f iso-8859-1 -t utf8 <file> > <output>`.
+
+# Changes
 
 ## v5.0.0
 
@@ -119,7 +148,7 @@ is printed on stderr (`SMuRF timing:`).
 
 On the HPC without Docker: `singularity build --fakeroot <name>.img smurf.def` (runs the tests during the build).
 
-## v4 (branch `pysam-port`)
+## v4.0.0 (pysam port, formerly branch `pysam-port`)
 
 VCF handling with pysam (Python 3.13); the filter logic equals v3 (tests in `tests/`, see `tests/README.md`).
 New options, all optional - without them the output is the same as v3:
@@ -140,15 +169,15 @@ worker stops the run; `SMuRF_config.ini` no longer contains the environment.
 Image only: no ENTRYPOINT (with Docker, Nextflow's own command was appended to it and SMuRF stopped with exit 2 on
 Google Batch). Code identical to v4.0.0. Run the image as `docker run <image> python /smurf/SMuRF.py ...`.
 
-### Release v4.0.0 (after the real-data check, tests/README.md)
+## Building and releasing an image
 
 ```bash
-git clone -b pysam-port <smurf_full.bundle or the GitHub repo> SMuRF_v4 && cd SMuRF_v4
-# set __version__ = 'v4.0.0' in SMuRF.py, commit, tag v4.0.0
-docker build -t vanboxtelbioinformatics/smurf:4.0.0 .     # 4.0.1: same steps with 4.0.1
-docker run --rm --entrypoint sh vanboxtelbioinformatics/smurf:4.0.0 -c "pip install -q pytest && python -m pytest -q tests"   # all pass
-docker push vanboxtelbioinformatics/smurf:4.0.0
-docker tag vanboxtelbioinformatics/smurf:4.0.0 <artifact_registry_path>/smurf:4.0.0      # the shared GCP registry
-docker push <artifact_registry_path>/smurf:4.0.0
+git clone -b master https://github.com/ToolsVanBox/SMuRF.git && cd SMuRF && git checkout v5.0.0
+docker build -t vanboxtelbioinformatics/smurf:5.0.0 .
+docker run --rm vanboxtelbioinformatics/smurf:5.0.0 sh -c "pip install -q pytest && python -m pytest -q tests"   # all pass
+docker push vanboxtelbioinformatics/smurf:5.0.0
+docker tag vanboxtelbioinformatics/smurf:5.0.0 <artifact_registry_path>/smurf:5.0.0      # the shared GCP registry
+docker push <artifact_registry_path>/smurf:5.0.0
 ```
-PTATO 2.0.0 (branch smurf-v4) uses `smurf:4.0.0`: Singularity pulls it from Docker Hub, GCP from the registry.
+Set `__version__` in SMuRF.py and tag the commit (`vX.Y.Z`) before building. PTATO 2.0.0 uses `smurf:5.0.0`
+(`configs/containers.config`): Singularity pulls it from Docker Hub, GCP from the registry.
